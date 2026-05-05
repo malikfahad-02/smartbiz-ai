@@ -1,0 +1,103 @@
+.receipts-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xl);
+}
+
+/* Stepper */
+.pipeline-stepper {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  padding: var(--space-lg) var(--space-xl);
+  background: var(--glass-bg);
+  backdrop-filter: var(--glass-blur);
+  border: var(--border-default);
+  border-radius: var(--radius-lg);
+}
+
+.stepper-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  position: relative;
+}
+
+.stepper-circle {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background: var(--bg-tertiary);
+  color: var(--text-muted);
+  border: 2px solid var(--bg-tertiary);
+  transition: all var(--transition-base);
+  flex-shrink: 0;
+}
+
+.stepper-step.active .stepper-circle {
+  background: var(--accent-blue);
+  border-color: var(--accent-blue);
+  color: white;
+  box-shadow: 0 0 16px rgba(59, 130, 246, 0.4);
+}
+
+.stepper-step.completed .stepper-circle {
+  background: var(--color-success);
+  border-color: var(--color-success);
+  color: white;
+}
+
+.stepper-label {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  transition: color var(--transition-fast);
+}
+
+.stepper-step.active .stepper-label {
+  color: var(--text-primary);
+}
+
+.stepper-step.completed .stepper-label {
+  color: var(--color-success-light);
+}
+
+.stepper-connector {
+  width: 40px;
+  height: 2px;
+  background: var(--bg-tertiary);
+  margin: 0 8px;
+  flex-shrink: 0;
+  transition: background var(--transition-base);
+}
+
+.stepper-step.completed .stepper-connector {
+  background: var(--color-success);
+}
+
+/* Content */
+.pipeline-content {
+  min-height: 400px;
+}
+
+@media (max-width: 768px) {
+  .pipeline-stepper {
+    flex-wrap: wrap;
+    gap: var(--space-sm);
+  }
+
+  .stepper-connector {
+    display: none;
+  }
+
+  .stepper-label {
+    font-size: 0.6875rem;
+  }
+}

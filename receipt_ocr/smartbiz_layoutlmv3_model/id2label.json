@@ -1,0 +1,11 @@
+{
+  "0": "B-DATE",
+  "1": "B-GRAND_TOTAL",
+  "2": "B-PRODUCT_NAME",
+  "3": "B-STORE_NAME",
+  "4": "I-DATE",
+  "5": "I-GRAND_TOTAL",
+  "6": "I-PRODUCT_NAME",
+  "7": "I-STORE_NAME",
+  "8": "O"
+}

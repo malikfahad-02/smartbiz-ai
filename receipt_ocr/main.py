@@ -1,0 +1,837 @@
+"""
+main.py - FastAPI Gateway for SmartBiz AI.
+
+Exposes the receipt OCR pipeline, chat engine, and database execution
+as REST endpoints consumed by the React frontend.
+
+Run:
+    cd D:/FYP/receipt_ocr
+    uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime, date
+from datetime import datetime as dt
+from typing import Any
+
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from sqlalchemy import text
+
+from app import (
+    get_extractor,
+    run_ocr,
+    run_agent,
+    handle_chat,
+    execute_action,
+)
+from hitl_ui import validate_action_payload
+from database_agent import engine, init_db, User, HREmployee, Customer, get_password_hash, verify_password, get_session, save_chat_message, get_recent_chat_history, cleanup_old_chats
+from sqlmodel import select, func, col
+from database_execution import lookup_unit_costs
+from db_utils import (
+    ALLOWED_TABLES,
+    JOIN_MAP,
+    get_table_columns,
+    build_where_clause,
+    get_low_stock_alerts,
+    get_expiry_alerts,
+)
+from payroll_service import execute_monthly_payroll
+from finance_service import generate_profit_and_loss, get_top_products
+from admin_service import get_approved_leaves, update_user_profile, change_user_password
+
+logger = logging.getLogger(__name__)
+
+
+# ============================================================================
+# Lifespan - warm up DB on startup
+# ============================================================================
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    logger.info("SmartBiz AI API starting up...")
+    init_db()
+    yield
+    logger.info("SmartBiz AI API shutting down.")
+
+
+app = FastAPI(
+    title="SmartBiz AI API",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+# ============================================================================
+# CORS - allow React dev server
+# ============================================================================
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ============================================================================
+# Request / Response Models
+# ============================================================================
+
+class ChatRequest(BaseModel):
+    message: str
+    history: list[dict] = []
+    session_id: str = "default_user"
+
+
+class ExecuteActionRequest(BaseModel):
+    payload: Any  # list[dict] | dict
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class UserCreate(BaseModel):
+    name: str
+    contact_number: str = ""
+    email: str
+    password: str
+    department: str = "Pending"
+
+
+def _ok(data: Any) -> dict:
+    """Wrap a successful response in the shape the frontend expects."""
+    return {"success": True, "data": data}
+
+
+def _serialize_row(row: dict) -> dict:
+    """Convert datetime objects to ISO strings for JSON serialization."""
+    out = {}
+    for k, v in row.items():
+        if isinstance(v, (datetime, date)):
+            out[k] = v.isoformat()
+        else:
+            out[k] = v
+    return out
+
+
+# ============================================================================
+# POST /api/upload-receipt
+# ============================================================================
+
+@app.post("/api/upload-receipt")
+async def upload_receipt(
+    file: UploadFile = File(...),
+    command: str = Form(""),
+):
+    """Full receipt pipeline: OCR -> Agent -> pending action payload."""
+    try:
+        image_bytes = await file.read()
+        if not image_bytes:
+            raise HTTPException(status_code=400, detail="Empty file uploaded.")
+
+        # Step 1: OCR
+        ocr_result = run_ocr(image_bytes)
+
+        # Step 2: Agent
+        pending_action = run_agent(ocr_result, command)
+
+        if pending_action is None:
+            return _ok({
+                "ocr_result": ocr_result,
+                "pending_action": None,
+                "agent_error": "AI agent could not parse the receipt. Try again.",
+            })
+
+        # Enrich each item in the data array with unit_cost from inventory DB
+        if isinstance(pending_action, dict) and isinstance(pending_action.get("data"), list):
+            pending_action["data"] = lookup_unit_costs(pending_action["data"])
+
+        return _ok({
+            "ocr_result": ocr_result,
+            "pending_action": pending_action,
+        })
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("upload-receipt failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+# ============================================================================
+# POST /api/chat
+# ============================================================================
+
+@app.post("/api/chat")
+async def chat(body: ChatRequest):
+    """Chat with the SmartBiz AI assistant."""
+    try:
+        session_id = body.session_id or "default_user"
+
+        with get_session() as db_session:
+            # Prune messages older than 48 hours (lightweight — runs on every request)
+            cleanup_old_chats(db_session)
+
+            # Run LLM routing + DB read (if read_db intent)
+            result = handle_chat(body.message, body.history, db_session=db_session)
+
+        if result.get("intent") == "read_db":
+            payload = result.get("payload", {})
+            special = payload.get("special_action") if isinstance(payload, dict) else None
+
+            if special == "run_payroll":
+                month = int(payload.get("month", dt.utcnow().month))
+                year = int(payload.get("year", dt.utcnow().year))
+                with get_session() as payroll_session:
+                    payroll_result = execute_monthly_payroll(
+                        month=month,
+                        year=year,
+                        db_session=payroll_session,
+                    )
+                result = {
+                    "intent": "read_db",
+                    "response": payroll_result["markdown"],                    "file_url": payroll_result.get("file_url"),                    "table_data": {
+                        "title": f"Monthly Payroll — {dt.utcnow().strftime('%B %Y')}",
+                        "columns": ["Employee", "Base Salary", "Deduct Days", "Deduction", "Final Payout"],
+                        "rows": payroll_result.get("rows", []),
+                        "summary_lines": [
+                            f"Total Payroll: ${payroll_result['total_payroll']:,.2f}",
+                            f"Employees Processed: {payroll_result['employee_count']}",
+                        ],
+                    },
+                    "metadata": {
+                        "total_payroll": payroll_result["total_payroll"],
+                        "employee_count": payroll_result["employee_count"],
+                    },
+                }
+            elif special == "generate_pl":
+                month = int(payload.get("month", dt.utcnow().month))
+                year = int(payload.get("year", dt.utcnow().year))
+                with get_session() as finance_session:
+                    pl = generate_profit_and_loss(
+                        month=month,
+                        year=year,
+                        db_session=finance_session,
+                    )
+                result = {
+                    "intent": "read_db",
+                    "response": pl["markdown"],
+                    "file_url": pl.get("file_url"),
+                    "table_data": pl["table_data"],
+                }
+
+        result_dict: dict[str, Any] = dict(result)
+
+        with get_session() as db_session:
+            # Keep the response shape stable for the frontend.
+            result_dict["proactive_alerts"] = []
+
+            # Persist user turn and assistant turn in the same txn
+            save_chat_message(session_id=session_id, role="user",
+                              content=body.message, db_session=db_session)
+            if result_dict.get("intent") in ("chat", "read_db", "system_file"):
+                save_chat_message(session_id=session_id, role="assistant",
+                                  content=result_dict.get("response", ""), db_session=db_session)
+            db_session.commit()
+
+        return _ok(result_dict)
+    except Exception as exc:
+        logger.exception("chat failed")
+        return _ok({
+            "intent": "chat",
+            "response": "I understood the request, but encountered a data formatting error. Let's do this manually.",
+            "payload": None,
+            "proactive_alerts": [],
+        })
+
+
+@app.get("/api/chat/history/{session_id}")
+def get_chat_history(session_id: str):
+    """Return chat messages from the last 48 hours for the given session."""
+    with get_session() as db_session:
+        messages = get_recent_chat_history(session_id=session_id, db_session=db_session)
+    return {"session_id": session_id, "messages": messages}
+
+
+# ============================================================================
+# GET /api/inventory/alerts
+# ============================================================================
+
+@app.get("/api/inventory/alerts")
+def get_inventory_alerts():
+    """Return merged expiry + low-stock alerts for the UI notification bar.
+
+    Expiry alerts are sorted nearest-first and appear before low-stock alerts
+    so the most urgent items are always at the top of the dropdown.
+    """
+    with get_session() as db_session:
+        expiry_alerts    = get_expiry_alerts(db_session)    # 📅 nearest expiry first
+        low_stock_alerts = get_low_stock_alerts(db_session) # 📦
+    all_alerts = expiry_alerts + low_stock_alerts
+    return {"alerts": all_alerts, "total": len(all_alerts)}
+
+
+# ============================================================================
+# POST /api/execute-action
+# ============================================================================
+
+@app.post("/api/execute-action")
+async def execute_confirmed(body: ExecuteActionRequest):
+    """Execute a user-confirmed HITL action payload."""
+    try:
+        validation = validate_action_payload(body.payload)
+        if not validation["ok"]:
+            raise HTTPException(status_code=400, detail=validation["message"])
+
+        cleaned = validation["payload"]
+        result = execute_action(cleaned)
+        return _ok(result)
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("execute-action failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+# ============================================================================
+# GET /api/data/{table}
+# ============================================================================
+
+@app.get("/api/data/{table}")
+async def get_data(table: str, search: str = ""):
+    """Fetch rows from an ERP table as JSON array."""
+    if table not in ALLOWED_TABLES:
+        raise HTTPException(
+            status_code=400,
+            detail="Unknown table. Allowed: " + str(sorted(ALLOWED_TABLES)),
+        )
+
+    try:
+        actual_cols = get_table_columns(engine, table)
+        if not actual_cols:
+            return _ok([])
+
+        select_parts = [table + "." + col for col in actual_cols]
+
+        join_info = JOIN_MAP.get(table, {})
+        extra_cols = join_info.get("extra_columns", [])
+        select_parts.extend(extra_cols)
+        join_clause = join_info.get("join_clause", "")
+
+        if search.strip():
+            where_sql, params = build_where_clause(table, search.strip())
+        else:
+            where_sql, params = "1=1", {}
+
+        sql = text(
+            "SELECT " + ", ".join(select_parts) + " "
+            "FROM " + table + " "
+            + join_clause + " "
+            "WHERE " + where_sql + " "
+            "ORDER BY 1 DESC LIMIT 200"
+        )
+
+        with engine.connect() as conn:
+            result = conn.execute(sql, params)
+            col_names = list(result.keys())
+            rows = result.fetchall()
+
+        data = [_serialize_row(dict(zip(col_names, row))) for row in rows]
+        return _ok(data)
+
+    except Exception as exc:
+        logger.exception("get_data failed for table: %s", table)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+# ============================================================================
+# POST /api/auth/login (mock - FYP demo)
+# ============================================================================
+
+@app.post("/api/auth/login")
+async def login(body: LoginRequest):
+    """Authenticate user against the users table."""
+    with get_session() as session:
+        stmt = select(User).where(User.email == body.email)
+        user = session.exec(stmt).first()
+
+        if user is None or not verify_password(body.password, user.hashed_password):
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+        if not user.is_approved:
+            raise HTTPException(status_code=403, detail="Your account is pending admin approval.")
+
+        return _ok({
+            "id": user.id,
+            "name": user.name,
+            "email": user.email,
+            "department": user.department,
+            "role": "Admin" if user.department == "Admin" else "Employee",
+            "is_approved": user.is_approved,
+            "avatar": None,
+        })
+
+
+# ============================================================================
+# POST /api/signup
+# ============================================================================
+
+@app.post("/api/signup")
+async def signup(body: UserCreate):
+    """Register a new user. First user auto-becomes Admin; others need approval."""
+    with get_session() as session:
+        # Check for duplicate email
+        existing = session.exec(select(User).where(User.email == body.email)).first()
+        if existing:
+            raise HTTPException(status_code=400, detail="Email already registered.")
+
+        # Count existing users to determine admin auto-assign
+        user_count = session.exec(select(func.count()).select_from(User)).one()
+
+        if user_count == 0:
+            # First user becomes Admin, auto-approved
+            department = "Admin"
+            is_approved = True
+            msg = "Admin account created successfully."
+        else:
+            department = body.department if body.department and body.department != "Pending" else "Pending"
+            is_approved = False
+            msg = "Account created successfully. Please wait for Admin approval."
+
+        new_user = User(
+            name=body.name,
+            contact_number=body.contact_number,
+            email=body.email,
+            hashed_password=get_password_hash(body.password),
+            department=department,
+            is_approved=is_approved,
+        )
+        session.add(new_user)
+        session.commit()
+        session.refresh(new_user)
+
+        return _ok({
+            "id": new_user.id,
+            "name": new_user.name,
+            "email": new_user.email,
+            "department": new_user.department,
+            "is_approved": new_user.is_approved,
+            "message": msg,
+        })
+
+
+# ============================================================================
+# GET /api/admin/pending-users  (Admin only)
+# ============================================================================
+
+@app.get("/api/admin/pending-users")
+async def get_pending_users():
+    """List all users awaiting admin approval."""
+    with get_session() as session:
+        stmt = select(User).where(User.is_approved == False).order_by(col(User.created_at).desc())  # type: ignore[arg-type]
+        users = session.exec(stmt).all()
+        return _ok([
+            {
+                "id": u.id,
+                "name": u.name,
+                "email": u.email,
+                "department": u.department,
+                "contact_number": u.contact_number,
+                "created_at": u.created_at.isoformat() if u.created_at else None,
+            }
+            for u in users
+        ])
+
+
+# ============================================================================
+# POST /api/admin/approve-user/{user_id}
+# ============================================================================
+
+@app.post("/api/admin/approve-user/{user_id}")
+async def approve_user(user_id: int):
+    """Approve a pending user account."""
+    with get_session() as session:
+        user = session.get(User, user_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found.")
+        user.is_approved = True
+        session.commit()
+        return _ok({"message": f"User '{user.name}' has been approved."})
+
+
+
+
+# ============================================================================
+# GET /api/dashboard-stats  (Fix 5: Live dashboard data)
+# ============================================================================
+
+@app.get("/api/dashboard-stats")
+async def dashboard_stats():
+    """Aggregated stats for the React dashboard — all from live DB."""
+    from datetime import timedelta
+    try:
+        today = datetime.now().date()
+        month_start = today.replace(day=1)
+        week_ago = today - timedelta(days=6)
+
+        with engine.connect() as conn:
+            # KPI: total inventory items
+            inv_count = conn.execute(text("SELECT COUNT(*) FROM inventory_items")).scalar() or 0
+
+            # KPI: sales today
+            sales_today = conn.execute(
+                text("SELECT COUNT(*) FROM sale_records WHERE sale_date::date = :d"),
+                {"d": today},
+            ).scalar() or 0
+
+            # KPI: revenue this month
+            revenue_mtd = conn.execute(
+                text("SELECT COALESCE(SUM(amount),0) FROM finance_entries WHERE entry_type='REVENUE' AND entry_date >= :ms"),
+                {"ms": month_start},
+            ).scalar() or 0
+
+            # KPI: active employees
+            emp_count = conn.execute(text("SELECT COUNT(*) FROM hr_employees")).scalar() or 0
+
+            # Sales trend (last 7 days)
+            sales_trend_rows = conn.execute(
+                text(
+                    "SELECT sale_date::date AS d, COALESCE(SUM(sale_price),0) AS total, COUNT(*) AS orders "
+                    "FROM sale_records WHERE sale_date::date >= :wa "
+                    "GROUP BY sale_date::date ORDER BY d"
+                ),
+                {"wa": week_ago},
+            ).fetchall()
+            sales_trend = [
+                {"date": r[0].strftime("%b %d"), "sales": float(r[1]), "orders": int(r[2])}
+                for r in sales_trend_rows
+            ]
+
+            # Top 8 inventory by quantity
+            inv_rows = conn.execute(
+                text("SELECT item_name, quantity, unit_cost FROM inventory_items ORDER BY quantity DESC LIMIT 8")
+            ).fetchall()
+            top_inventory = [
+                {"name": r[0][:18], "quantity": int(r[1] or 0), "cost": float(r[2] or 0)}
+                for r in inv_rows
+            ]
+
+            # Expense breakdown by description keyword
+            expense_rows = conn.execute(
+                text(
+                    "SELECT description, COALESCE(SUM(amount),0) AS total "
+                    "FROM finance_entries WHERE entry_type='EXPENSE' "
+                    "GROUP BY description ORDER BY total DESC LIMIT 6"
+                )
+            ).fetchall()
+            colors = ["#3b82f6", "#8b5cf6", "#f59e0b", "#10b981", "#ef4444", "#ec4899"]
+            expense_cats = [
+                {"name": r[0][:20] if r[0] else "Other", "value": float(r[1]), "color": colors[i % len(colors)]}
+                for i, r in enumerate(expense_rows)
+            ]
+
+            # Recent activity (last 10 records across tables)
+            activities = []
+            recent_sales = conn.execute(
+                text("SELECT sale_id, sale_price, sale_date FROM sale_records ORDER BY sale_id DESC LIMIT 5")
+            ).fetchall()
+            for r in recent_sales:
+                activities.append({
+                    "id": f"s-{r[0]}", "type": "sale",
+                    "description": f"Sale recorded: Rp {r[1]:,.0f}" if r[1] else "Sale recorded",
+                    "timestamp": r[2].isoformat() if r[2] else "", "status": "success",
+                })
+
+            recent_finance = conn.execute(
+                text("SELECT entry_id, entry_type, amount, description, entry_date FROM finance_entries ORDER BY entry_id DESC LIMIT 5")
+            ).fetchall()
+            for r in recent_finance:
+                activities.append({
+                    "id": f"f-{r[0]}", "type": "finance",
+                    "description": f"{r[1]}: Rp {r[2]:,.0f} - {r[3] or ''}"[:60],
+                    "timestamp": r[4].isoformat() if r[4] else "", "status": "success" if r[1] == "REVENUE" else "warning",
+                })
+
+            activities.sort(key=lambda a: a["timestamp"], reverse=True)
+
+        return _ok({
+            "kpis": {
+                "inventory_count": inv_count,
+                "sales_today": sales_today,
+                "revenue_mtd": float(revenue_mtd),
+                "employee_count": emp_count,
+            },
+            "sales_trend": sales_trend,
+            "top_inventory": top_inventory,
+            "expense_categories": expense_cats,
+            "activities": activities[:10],
+        })
+
+    except Exception as exc:
+        logger.exception("dashboard-stats failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+
+# ============================================================================
+# GET /api/hr/employee/{employee_id}
+# ============================================================================
+
+@app.get("/api/hr/employee/{employee_id}")
+async def get_employee_by_id(employee_id: int):
+    """Fetch a single HR employee by primary key."""
+    with get_session() as session:
+        employee = session.exec(
+            select(HREmployee).where(HREmployee.employee_id == employee_id)
+        ).first()
+        if not employee:
+            raise HTTPException(status_code=404, detail=f"No employee found with id={employee_id}")
+        return _ok(employee.dict())
+
+
+# ============================================================================
+# PATCH /api/hr/employee/{employee_id}
+# ============================================================================
+
+@app.patch("/api/hr/employee/{employee_id}")
+async def update_employee_by_id(employee_id: int, updates: dict = Body(...)):
+    """Update specific fields of an HR employee."""
+    with get_session() as session:
+        employee = session.exec(
+            select(HREmployee).where(HREmployee.employee_id == employee_id)
+        ).first()
+        if not employee:
+            raise HTTPException(status_code=404, detail=f"No employee found with id={employee_id}")
+        for field, value in updates.items():
+            if hasattr(employee, field) and field != "employee_id":
+                setattr(employee, field, value)
+        session.add(employee)
+        session.commit()
+        session.refresh(employee)
+        return _ok({"success": True, "updated": employee.dict()})
+
+
+# ============================================================================
+# Health check
+# ============================================================================
+
+@app.get("/api/health")
+async def health():
+    return {"status": "ok", "service": "SmartBiz AI API"}
+
+# ============================================================================
+# GET /api/customers  (CRM)
+# ============================================================================
+
+@app.get("/api/customers")
+def get_all_customers():
+    """Return all customers ordered by name for the HITL sales dropdown."""
+    with get_session() as db_session:
+        customers = db_session.exec(
+            select(Customer).order_by(Customer.full_name)
+        ).all()
+        return [c.dict() for c in customers]
+
+
+# ============================================================================
+# GET /api/invoices/{filename}  (PDF invoice download)
+# ============================================================================
+
+@app.get("/api/invoices/{filename}")
+def download_invoice(filename: str):
+    """Serve a generated PDF invoice. Sanitises filename to block path traversal."""
+    safe_name = os.path.basename(filename)  # security: strip any path components
+    filepath  = os.path.join(os.path.dirname(os.path.abspath(__file__)), "invoices", safe_name)
+    if not os.path.exists(filepath):
+        raise HTTPException(status_code=404, detail=f"Invoice '{safe_name}' not found.")
+    return FileResponse(
+        path=filepath,
+        filename=safe_name,
+        media_type="application/pdf",
+    )
+
+
+# ============================================================================
+# GET /api/reports/top-products  (Top selling products by revenue)
+# ============================================================================
+
+@app.get("/api/reports/top-products")
+def top_products_endpoint(limit: int = 10):
+    """
+    Returns top N products by revenue with their percentage of grand total.
+    Uses raw SQL via engine.connect() for maximum SQLModel/SQLAlchemy compatibility.
+    Never returns HTTP 500 — errors are captured in debug_error field.
+    Query param: limit (default 10, max 20).
+    """
+    import traceback
+    try:
+        limit = min(max(int(limit), 1), 20)
+        sql = text("""
+            WITH ranked AS (
+                SELECT
+                    item_name,
+                    SUM(COALESCE(NULLIF(grand_total, 0), unit_price * quantity_sold, 0.0)) AS total_revenue,
+                    SUM(quantity_sold) AS total_qty
+                FROM sale_records
+                WHERE item_name IS NOT NULL AND item_name != ''
+                GROUP BY item_name
+            ),
+            totals AS (
+                SELECT COALESCE(SUM(total_revenue), 0.0) AS grand_total FROM ranked
+            )
+            SELECT
+                r.item_name,
+                r.total_revenue,
+                r.total_qty,
+                CASE WHEN t.grand_total > 0
+                     THEN r.total_revenue * 100.0 / t.grand_total
+                     ELSE 0.0
+                END AS percentage
+            FROM ranked r, totals t
+            ORDER BY r.total_revenue DESC
+            LIMIT :limit
+        """)
+        with engine.connect() as conn:
+            rows = conn.execute(sql, {"limit": limit}).fetchall()
+        if not rows:
+            return {"products": [], "total_items": 0}
+        products = [
+            {
+                "item_name":     row[0],
+                "total_revenue": round(float(row[1] or 0), 2),
+                "total_qty":     int(row[2] or 0),
+                "percentage":    round(float(row[3] or 0), 1),
+            }
+            for row in rows
+        ]
+        return {"products": products, "total_items": len(products)}
+    except Exception as e:
+        traceback.print_exc()
+        return {"products": [], "total_items": 0, "debug_error": str(e)}
+
+
+# ============================================================================
+# GET /api/reports/{filename}  (PDF report download)
+# ============================================================================
+
+@app.get("/api/reports/{filename}")
+def download_report(filename: str):
+    """Serve a generated PDF report. Sanitises filename to block path traversal."""
+    safe_name = os.path.basename(filename)  # security: strip any path components
+    filepath  = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports", safe_name)
+    if not os.path.exists(filepath):
+        raise HTTPException(status_code=404, detail=f"Report '{safe_name}' not found.")
+    return FileResponse(
+        path=filepath,
+        filename=safe_name,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={safe_name}"},
+    )
+
+
+# ============================================================================
+# POST /api/reports/generate  (structured table → PDF)
+# ============================================================================
+
+class ReportGenerateRequest(BaseModel):
+    title: str
+    columns: list[str]
+    rows: list[list]
+    summary_lines: list[str] = []
+
+
+@app.post("/api/reports/generate")
+def generate_report(body: ReportGenerateRequest):
+    """Accept structured table data and return a PDF download URL."""
+    from report_pdf_service import generate_report_pdf
+    filename = generate_report_pdf(
+        title=body.title,
+        columns=body.columns,
+        rows=body.rows,
+        summary_lines=body.summary_lines,
+    )
+    if not filename:
+        raise HTTPException(status_code=500, detail="PDF generation failed.")
+    return {"pdf_url": f"/api/reports/{filename}"}
+
+
+# ============================================================================
+# Request body models — Admin / User settings
+# ============================================================================
+
+class ProfileUpdateBody(BaseModel):
+    user_id: int
+    name: str = ""
+    email: str = ""
+
+
+class PasswordChangeBody(BaseModel):
+    user_id: int
+    current_password: str
+    new_password: str
+
+
+# ============================================================================
+# GET /api/admin/approved-leaves
+# ============================================================================
+
+@app.get("/api/admin/approved-leaves")
+async def approved_leaves():
+    """Return employees currently on approved leave (overlapping today)."""
+    with get_session() as db_session:
+        return _ok(get_approved_leaves(db_session))
+
+
+# ============================================================================
+# PUT /api/users/update-profile
+# ============================================================================
+
+@app.put("/api/users/update-profile")
+async def update_profile(body: ProfileUpdateBody):
+    """Update the authenticated user's display name and email."""
+    with get_session() as db_session:
+        return _ok(
+            update_user_profile(
+                user_id=body.user_id,
+                name=body.name,
+                email=body.email,
+                db_session=db_session,
+            )
+        )
+
+
+# ============================================================================
+# PUT /api/users/change-password
+# ============================================================================
+
+@app.put("/api/users/change-password")
+async def change_password(body: PasswordChangeBody):
+    """Verify the current password then hash and save the new one."""
+    with get_session() as db_session:
+        return _ok(
+            change_user_password(
+                user_id=body.user_id,
+                current_password=body.current_password,
+                new_password=body.new_password,
+                db_session=db_session,
+            )
+        )

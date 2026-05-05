@@ -1,0 +1,222 @@
+.chat-msg {
+  display: flex;
+  gap: 10px;
+  max-width: 85%;
+  animation: fadeIn 0.2s ease;
+}
+
+.chat-msg-user {
+  align-self: flex-end;
+  flex-direction: row-reverse;
+}
+
+.chat-msg-assistant {
+  align-self: flex-start;
+}
+
+.chat-msg-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.875rem;
+  flex-shrink: 0;
+  margin-top: 4px;
+}
+
+.assistant-avatar {
+  background: var(--bg-tertiary);
+}
+
+.user-avatar {
+  background: var(--gradient-primary);
+  color: white;
+  font-weight: 600;
+  font-size: 0.75rem;
+}
+
+.chat-msg-content {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-msg-bubble {
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  font-size: 0.875rem;
+  line-height: 1.6;
+}
+
+.user-bubble {
+  background: var(--accent-blue);
+  color: white;
+  border-bottom-right-radius: 4px;
+}
+
+.user-bubble p {
+  color: white;
+}
+
+.assistant-bubble {
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  border-bottom-left-radius: 4px;
+}
+
+.assistant-bubble p {
+  color: var(--text-secondary);
+  margin-bottom: 8px;
+}
+
+.assistant-bubble p:last-child {
+  margin-bottom: 0;
+}
+
+.assistant-bubble strong {
+  color: var(--text-primary);
+}
+
+/* Inline tables */
+.chat-table-wrap {
+  overflow-x: auto;
+  margin: 8px 0;
+  border-radius: var(--radius-md);
+  border: var(--border-light);
+}
+
+.chat-data-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.chat-data-table th {
+  padding: 8px 12px;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  background: var(--bg-elevated);
+  text-align: left;
+  border-bottom: 2px solid rgba(255, 255, 255, 0.15);
+  white-space: nowrap;
+}
+
+.chat-data-table tr:nth-child(even) td {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.chat-data-table td {
+  padding: 6px 12px;
+  font-size: 0.8125rem;
+  border-bottom: var(--border-light);
+}
+
+/* Action card */
+.chat-action-card {
+  background: var(--bg-elevated);
+  border: 1px solid rgba(245, 158, 11, 0.2);
+  border-radius: var(--radius-md);
+  padding: var(--space-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.chat-action-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.chat-action-table {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.chat-action-ui-message {
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  font-size: 0.82rem;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+
+.chat-action-preview {
+  background: var(--bg-tertiary);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  overflow-x: auto;
+}
+
+.chat-action-preview pre {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.chat-action-buttons {
+  display: flex;
+  gap: var(--space-sm);
+}
+
+.chat-msg-time {
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+}
+
+.chat-msg-user .chat-msg-time {
+  text-align: right;
+}
+
+/* ── Proactive low-stock alert banner (Check 1) ─────────────────────────── */
+.proactive-alert-banner {
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  border-left: 4px solid #ef4444;
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.proactive-alert-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #dc2626;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.proactive-alert-item {
+  font-size: 0.875rem;
+  color: #b91c1c;
+  line-height: 1.5;
+}
+.proactive-alert-item.proactive-alert-critical {
+  color: #dc2626;
+  font-weight: 600;
+}
+.proactive-alert-item.proactive-alert-warning {
+  color: #b45309;
+}
+
+/* ── _ui_message enrichment banner (Check 3) ────────────────────────────── */
+.ui-alert-banner {
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  border-left: 4px solid #f59e0b;
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  font-size: 0.875rem;
+  color: #92400e;
+  font-weight: 500;
+  line-height: 1.5;
+}

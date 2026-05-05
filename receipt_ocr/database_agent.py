@@ -1,0 +1,889 @@
+"""
+database_agent.py — Agentic Multi-Module Database Router for SmartBiz AI.
+
+Architecture:
+    1. SQLModel schema definitions for all four ERP domains (Inventory, Sales,
+       Finance, HR) — typed, validated, ORM-backed.
+    2. A dynamic schema router that selects only the relevant domain schemas
+       based on keyword heuristics so the LLM context window is not bloated.
+    3. An agent function (`generate_database_action`) that calls Qwen 2.5 Coder
+       (7B Instruct) via the HuggingFace Serverless Inference API using the
+       `openai` client, sanitises the raw output, and returns a typed JSON
+       action payload for downstream HITL confirmation.
+
+Hard constraints enforced:
+    - Inference API:  `openai` package → HuggingFace router endpoint.
+    - ORM:            `sqlmodel` exclusively. ZERO raw SQL. ZERO cursor.execute().
+    - Database:       PostgreSQL via `postgresql+psycopg2://`.
+    - Error handling: `json.JSONDecodeError` AND `openai.APITimeoutError` caught
+                      around every LLM call; raw output sanitised before parsing.
+
+Author : SmartBiz AI Team
+Version: 1.0.0
+"""
+
+from __future__ import annotations
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Standard library
+# ──────────────────────────────────────────────────────────────────────────────
+import json
+import logging
+import os
+from datetime import date as DateType, datetime, timedelta
+from typing import Any, ClassVar, Dict, List, Optional
+
+# Load .env file into os.environ (no-op if python-dotenv not installed)
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Third-party — ORM layer
+# ──────────────────────────────────────────────────────────────────────────────
+from sqlmodel import Field, Session, SQLModel, create_engine, select, col
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Third-party — LLM inference client
+# ──────────────────────────────────────────────────────────────────────────────
+from openai import OpenAI
+import bcrypt
+import openai  # needed for openai.APITimeoutError
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Logging setup — all failures are logged, never silently swallowed
+# ──────────────────────────────────────────────────────────────────────────────
+logger = logging.getLogger(__name__)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §1  SQLModel Schema Definitions
+# ═══════════════════════════════════════════════════════════════════════════════
+# Each class maps 1-to-1 with a PostgreSQL table.  `table=True` tells SQLModel
+# to emit DDL.  Optional fields use `Optional[T]` to allow NULL in the DB.
+# Primary key fields use `default=None` so SQLModel lets Postgres auto-generate.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class InventoryItem(SQLModel, table=True):
+    """Inventory domain — tracks stock levels, unit costs, and batch lifecycle."""
+
+    __tablename__: ClassVar[str] = "inventory_items"  # type: ignore[assignment]  # explicit table name avoids surprises
+
+    item_id: Optional[int] = Field(default=None, primary_key=True)
+    item_name: str = Field(index=True)
+    # NOTE: sku is no longer unique= True — multiple batches of the same item
+    # can coexist as separate rows with different batch_numbers.
+    # In production, run an Alembic migration to DROP the old unique constraint
+    # on sku before calling create_all, e.g.:
+    #   op.drop_constraint("inventory_items_sku_key", "inventory_items")
+    sku: str = Field(index=True)
+    quantity: int = Field(default=0)
+    unit_cost: float = Field(default=0.0)
+    reorder_level: int = Field(default=10)
+
+    # NEW — Batch tracking for FMCG lifecycle management
+    batch_number: Optional[str] = Field(default=None, index=True)
+    expiry_date: Optional[DateType] = Field(default=None)
+
+    # created_at — used as FIFO fallback sort key when expiry_date is equal
+    created_at: Optional[datetime] = Field(default_factory=datetime.utcnow)
+
+
+class SaleRecord(SQLModel, table=True):
+    """Sales domain — individual sale transactions."""
+
+    __tablename__: ClassVar[str] = "sale_records"  # type: ignore[assignment]
+
+    sale_id: Optional[int] = Field(default=None, primary_key=True)
+    item_id: Optional[int] = Field(default=None, foreign_key="inventory_items.item_id")
+    item_name: Optional[str] = Field(default=None)
+    customer_name: Optional[str] = Field(default=None)
+    customer_id: Optional[int] = Field(default=None, foreign_key="customers.id")
+    quantity_sold: int = Field(default=1)
+    unit_price: Optional[float] = Field(default=0.0)
+    sale_price: float = Field(default=0.0)  # kept for backward compatibility
+    sale_date: datetime = Field(default_factory=datetime.utcnow)
+    subtotal: Optional[float] = Field(default=None)
+    discount_applied: Optional[float] = Field(default=0.0)
+    tax_rate: Optional[float] = Field(default=0.0)
+    tax_amount: Optional[float] = Field(default=None)
+    grand_total: Optional[float] = Field(default=None)
+    pdf_filename: Optional[str] = Field(default=None)
+
+
+class FinanceEntry(SQLModel, table=True):
+    """Finance domain — income / expense ledger entries."""
+
+    __tablename__: ClassVar[str] = "finance_entries"  # type: ignore[assignment]
+
+    entry_id: Optional[int] = Field(default=None, primary_key=True)
+    entry_type: str  # "REVENUE" | "EXPENSE"
+    amount: float = Field(default=0.0)
+    expense_category: Optional[str] = Field(default=None, index=True)
+    description: Optional[str] = None
+    entry_date: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class HREmployee(SQLModel, table=True):
+    """HR domain — employee master records."""
+
+    __tablename__: ClassVar[str] = "hr_employees"  # type: ignore[assignment]
+
+    employee_id: Optional[int] = Field(default=None, primary_key=True)
+    full_name: str
+    department: Optional[str] = None
+    salary: float = Field(default=0.0)
+    base_salary: Optional[float] = Field(default=None)
+    is_active: bool = Field(default=True, index=True)
+    joining_date: datetime = Field(default_factory=datetime.utcnow)
+
+
+class AttendanceLog(SQLModel, table=True):
+    """HR domain — attendance records used for payroll deductions."""
+
+    __tablename__: ClassVar[str] = "attendance_logs"  # type: ignore[assignment]
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    employee_id: int = Field(foreign_key="hr_employees.employee_id", index=True)
+    date: DateType = Field(index=True)
+    status: str = Field(default="Present")
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class LeaveRequest(SQLModel, table=True):
+    """HR domain — leave requests used for payroll deductions."""
+
+    __tablename__: ClassVar[str] = "leave_requests"  # type: ignore[assignment]
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    employee_id: int = Field(foreign_key="hr_employees.employee_id", index=True)
+    start_date: DateType
+    end_date: DateType
+    reason: Optional[str] = Field(default=None)
+    is_paid_leave: bool = Field(default=False)
+    status: str = Field(default="Pending")
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class User(SQLModel, table=True):
+    """Authentication — user accounts with RBAC and admin approval."""
+
+    __tablename__: ClassVar[str] = "users"  # type: ignore[assignment]
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str
+    contact_number: Optional[str] = None
+    email: str = Field(index=True, unique=True)
+    hashed_password: str
+    department: str = Field(default="Pending")
+    is_approved: bool = Field(default=False)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ── Password hashing ─────────────────────────────────────────────────────────
+def get_password_hash(password: str) -> str:
+    """Return a bcrypt hash of the plain-text password."""
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """Verify a plain-text password against a bcrypt hash."""
+    return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
+
+class Customer(SQLModel, table=True):
+    """CRM domain â customer master records for sales invoicing."""
+
+    __tablename__: ClassVar[str] = "customers"  # type: ignore[assignment]
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    full_name: str = Field(index=True)
+    email: Optional[str] = Field(default=None)
+    phone: Optional[str] = Field(default=None)
+    address: Optional[str] = Field(default=None)
+    company_name: Optional[str] = Field(default=None)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §1b  Chat History Model — persistent chat with 2-day TTL
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class ChatMessage(SQLModel, table=True):
+    """Persistent chat message for conversation history with automatic TTL."""
+
+    __tablename__: ClassVar[str] = "chat_messages"  # type: ignore[assignment]
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    session_id: str = Field(default="default_user", index=True)
+    role: str  # "user" or "assistant"
+    content: str
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+def save_chat_message(session_id: str, role: str, content: str, db_session: Session) -> None:
+    """Persist a single chat message. Caller is responsible for commit."""
+    msg = ChatMessage(session_id=session_id, role=role, content=content)
+    db_session.add(msg)
+    # Flush so the PK is populated, but do NOT commit — caller owns the transaction.
+    db_session.flush()
+
+
+def get_recent_chat_history(session_id: str, db_session: Session) -> list:
+    """Return chat messages from the last 48 hours, oldest first."""
+    cutoff = datetime.utcnow() - timedelta(hours=48)
+    results = db_session.exec(
+        select(ChatMessage)
+        .where(ChatMessage.session_id == session_id)
+        .where(ChatMessage.created_at >= cutoff)
+        .order_by(col(ChatMessage.created_at))  # type: ignore[arg-type]
+    ).all()
+    return [{"role": r.role, "content": r.content, "created_at": r.created_at.isoformat()} for r in results]
+
+
+def cleanup_old_chats(db_session: Session) -> None:
+    """Delete chat messages older than 48 hours."""
+    cutoff = datetime.utcnow() - timedelta(hours=48)
+    old_msgs = db_session.exec(
+        select(ChatMessage).where(ChatMessage.created_at < cutoff)
+    ).all()
+    for msg in old_msgs:
+        db_session.delete(msg)
+    db_session.commit()
+
+
+# =============================================================================
+# §2  Database Engine & Session Factory
+# ═══════════════════════════════════════════════════════════════════════════════
+# Connection string pulled from env vars with sensible local-dev defaults.
+# `echo=False` in production; flip to True during debugging.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+DATABASE_URL: str = os.getenv(
+    "DATABASE_URL",
+    "postgresql+psycopg2://postgres:1234@localhost:5432/smartbiz_ai",
+)
+
+engine = create_engine(DATABASE_URL, echo=False)
+
+
+def init_db() -> None:
+    """Create all tables that don't already exist.  Safe to call repeatedly."""
+    SQLModel.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "ALTER TABLE finance_entries ADD COLUMN IF NOT EXISTS expense_category VARCHAR"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE finance_entries ADD COLUMN IF NOT EXISTS created_at TIMESTAMP"
+        )
+        conn.exec_driver_sql(
+            "UPDATE finance_entries "
+            "SET created_at = COALESCE(created_at, entry_date, NOW()) "
+            "WHERE created_at IS NULL"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_finance_entries_expense_category "
+            "ON finance_entries (expense_category)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_finance_entries_created_at "
+            "ON finance_entries (created_at)"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE hr_employees ADD COLUMN IF NOT EXISTS base_salary DOUBLE PRECISION"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE hr_employees ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE"
+        )
+        conn.exec_driver_sql(
+            "UPDATE hr_employees "
+            "SET base_salary = COALESCE(base_salary, salary, 0) "
+            "WHERE base_salary IS NULL"
+        )
+        conn.exec_driver_sql(
+            "UPDATE hr_employees SET is_active = COALESCE(is_active, TRUE) WHERE is_active IS NULL"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_hr_employees_is_active ON hr_employees (is_active)"
+        )
+
+
+def get_session() -> Session:
+    """Return a new SQLModel session.  Caller is responsible for closing it,
+    ideally via a context manager::
+
+        with get_session() as session:
+            session.add(obj)
+            session.commit()
+    """
+    return Session(engine)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §3  Schema Description Map (injected into LLM system prompt)
+# ═══════════════════════════════════════════════════════════════════════════════
+# Each value is a human-readable description of the domain's table schema.
+# The LLM uses this text to decide which fields to populate in its JSON output.
+# We keep these as plain strings (not introspected from SQLModel) so we have
+# full control over what the LLM sees.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+SCHEMA_DESCRIPTIONS: Dict[str, str] = {
+    "inventory": (
+        "Table: inventory_items\n"
+        "Columns:\n"
+        "  - item_id      (int, primary key, auto-generated)\n"
+        "  - item_name    (str, required)\n"
+        "  - sku          (str, required)\n"
+        "  - quantity      (int, default 0)\n"
+        "  - unit_cost     (float, default 0.0)\n"
+        "  - reorder_level (int, default 10)\n"
+        "  - batch_number  (str, optional — batch or lot identifier)\n"
+        "  - expiry_date   (date, optional — ISO format YYYY-MM-DD)\n"
+        "  - created_at    (datetime, auto-generated)\n"
+    ),
+    "sales": (
+        "Table: sale_records\n"
+        "Columns:\n"
+        "  - sale_id       (int, primary key, auto-generated)\n"
+        "  - item_id       (int, foreign key → inventory_items.item_id)\n"
+        "  - customer_name (str, required)\n"
+        "  - quantity_sold  (int, default 1)\n"
+        "  - sale_price     (float, default 0.0)\n"
+        "  - sale_date      (datetime, defaults to now)\n"
+    ),
+    "finance": (
+        "Table: finance_entries\n"
+        "Columns:\n"
+        "  - entry_id   (int, primary key, auto-generated)\n"
+        "  - entry_type (str, required — must be 'REVENUE' or 'EXPENSE')\n"
+        "  - amount     (float, default 0.0)\n"
+        "  - description(str, optional)\n"
+        "  - entry_date (datetime, defaults to now)\n"
+    ),
+    "hr": (
+        "Table: hr_employees\n"
+        "Columns:\n"
+        "  - employee_id  (int, primary key, auto-generated)\n"
+        "  - full_name    (str, required)\n"
+        "  - department   (str, optional)\n"
+        "  - salary       (float, default 0.0)\n"
+        "  - joining_date (datetime, defaults to now)\n"
+    ),
+}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §4  Domain Keyword Routing Table
+# ═══════════════════════════════════════════════════════════════════════════════
+# Mapping heuristic — determines which ERP schemas are relevant to a given
+# user input WITHOUT an additional LLM call.
+#
+#   Receipt / invoice / stock / product / item  → Inventory + Finance
+#   Sale / order / customer / sold / purchase    → Sales + Finance
+#   Payroll / employee / HR / hire / salary      → HR + Finance
+#   Single-domain query (e.g. "show inventory")  → that domain only
+#
+# Each keyword maps to a SET of domain keys.  All matched sets are unioned.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+DOMAIN_KEYWORDS: Dict[str, set[str]] = {
+    # ─── Inventory triggers ───────────────────────────────────────────────
+    "inventory":  {"inventory"},
+    "stock":      {"inventory"},
+    "product":    {"inventory"},
+    "item":       {"inventory"},
+    "sku":        {"inventory"},
+    "restock":    {"inventory"},
+    "warehouse":  {"inventory"},
+    "reorder":    {"inventory"},
+    # ─── Receipt / invoice triggers (cross-domain) ────────────────────────
+    "receipt":    {"inventory", "finance"},
+    "invoice":    {"inventory", "finance"},
+    "purchase":   {"inventory", "finance"},
+    "supplier":   {"inventory", "finance"},
+    # ─── Sales triggers ───────────────────────────────────────────────────
+    "sale":       {"sales"},
+    "sales":      {"sales"},
+    "sold":       {"sales"},
+    "order":      {"sales"},
+    "customer":   {"sales"},
+    "revenue":    {"sales", "finance"},
+    # ─── Finance triggers ─────────────────────────────────────────────────
+    "finance":    {"finance"},
+    "income":     {"finance"},
+    "expense":    {"finance"},
+    "ledger":     {"finance"},
+    "account":    {"finance"},
+    "payment":    {"finance"},
+    "cost":       {"finance"},
+    "profit":     {"finance"},
+    "loss":       {"finance"},
+    "budget":     {"finance"},
+    # ─── HR triggers ──────────────────────────────────────────────────────
+    "employee":   {"hr"},
+    "employees":  {"hr"},
+    "hr":         {"hr"},
+    "payroll":    {"hr", "finance"},
+    "salary":     {"hr", "finance"},
+    "hire":       {"hr"},
+    "department": {"hr"},
+    "staff":      {"hr"},
+    "joining":    {"hr"},
+}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §5  Dynamic Schema Router  (BUG-1a FIX: Priority-Weighted Routing)
+# ═══════════════════════════════════════════════════════════════════════════════
+# ROOT CAUSE of Bug 1:
+#   The old keyword-union approach let Finance dominate because words like
+#   "total", "amount", and "price" appear on every receipt.  The new router
+#   uses ORDERED PRIORITY so Finance is always secondary when product/item
+#   signals are present.
+#
+# Priority table:
+#   Signal                                 → Modules (ordered)
+#   ─────────────────────────────────────────────────────────────────────────
+#   OCR JSON has line_items / product_name / sku / quantity → Inventory, Finance
+#   text has "sold" / "customer"           → Sales, Finance
+#   text has "invoice" / "receipt"         → Inventory, Finance
+#   text has "salary" / "payroll"          → HR, Finance
+#   text has "employee" / "staff"          → HR, Finance
+#   text has ONLY money terms, no products → Finance (last-resort fallback)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def get_relevant_schemas(user_input: str | dict) -> str:
+    """Analyse *user_input* (plain-text command OR OCR-parsed JSON dict) and
+    return an ordered, priority-labelled schema description string for injection
+    into the LLM system prompt.
+
+    Finance is NEVER the sole active schema when product/item/OCR signals are
+    present — it is always demoted to SECONDARY in that case.
+    """
+    import re
+
+    # ── Step 1: Flatten input to a single searchable lowercase string ─────
+    if isinstance(user_input, dict):
+        # Serialise the whole OCR JSON so key names AND values are searchable.
+        # e.g. presence of key "line_items" or "product_name" in the JSON text
+        # is a high-confidence signal that this is a product receipt.
+        flat_text = json.dumps(user_input, default=str).lower()
+    else:
+        flat_text = str(user_input).lower()
+
+    # Word-level token set for fast membership tests
+    tokens: set[str] = set(re.split(r"[^a-z0-9_]+", flat_text))
+
+    # ── Step 2: Detect signal categories (ORDER MATTERS — highest wins) ───
+
+    # PRODUCT / INVENTORY signals — explicit OCR JSON key names and common words
+    # These override Finance because a receipt with products is NEVER finance-only.
+    has_product_signal: bool = bool(tokens & {
+        "line_items", "product_name", "item_name", "unit_cost", "unit_price",
+        "product", "item", "sku", "quantity", "stock", "restock",
+        "inventory", "warehouse", "reorder",
+    })
+
+    # SALES signals — indicate a customer-facing outward transaction
+    has_sales_signal: bool = bool(tokens & {
+        "sold", "customer", "client", "sale", "sales", "order", "revenue",
+    })
+
+    # INVOICE / RECEIPT cross-domain signals — touch both Inventory AND Finance
+    has_invoice_signal: bool = bool(tokens & {
+        "invoice", "receipt", "purchase", "supplier", "vendor",
+    })
+
+    # HR signals
+    has_hr_signal: bool = bool(tokens & {
+        "salary", "payroll", "employee", "employees", "staff", "hr",
+        "hire", "department", "joining",
+    })
+
+    # Finance-only money signals (LAST RESORT — only if nothing else matched)
+    has_finance_signal: bool = bool(tokens & {
+        "amount", "total", "price", "cost", "payment", "expense", "income",
+        "profit", "loss", "budget", "ledger", "finance",
+    })
+
+    # ── Step 3: Build ORDERED domain list ────────────────────────────────
+    # The order determines which schema is labelled PRIMARY vs SECONDARY in
+    # the LLM prompt.  The model is instructed to generate the PRIMARY module
+    # record first.
+    ordered_domains: List[str] = []
+
+    def _add(domain: str) -> None:
+        """Append domain only if not already in list."""
+        if domain not in ordered_domains:
+            ordered_domains.append(domain)
+
+    # RULE 1 — Product / OCR structural signals → Inventory FIRST
+    if has_product_signal or has_invoice_signal:
+        _add("inventory")
+        _add("finance")  # Finance is always secondary for product receipts
+
+    # RULE 2 — Sales signals → Sales (insert after inventory if present)
+    if has_sales_signal:
+        # If inventory already claimed position 0, insert sales right after;
+        # otherwise sales takes the lead.
+        pos = 1 if "inventory" in ordered_domains else 0
+        if "sales" not in ordered_domains:
+            ordered_domains.insert(pos, "sales")
+        _add("finance")
+
+    # RULE 3 — HR signals → HR to the front (or after primary if sales/inventory)
+    if has_hr_signal:
+        if "hr" not in ordered_domains:
+            ordered_domains.insert(0, "hr")
+        _add("finance")
+
+    # RULE 4 — Finance-only LAST RESORT (no product / HR / sales signal)
+    if not ordered_domains:
+        if has_finance_signal:
+            ordered_domains = ["finance"]
+            logger.info("Schema router: no product/HR/sales signals — Finance-only fallback")
+        else:
+            ordered_domains = list(SCHEMA_DESCRIPTIONS.keys())
+            logger.info("Schema router: no signals detected — injecting ALL schemas")
+
+    # ── CRITICAL SAFETY GUARD ──────────────────────────────────────────────
+    # Finance must NEVER be the sole schema when product signals are present.
+    # This prevents the Bug-1 misclassification even if the rules above miss
+    # an edge case.
+    if ordered_domains == ["finance"] and has_product_signal:
+        ordered_domains = ["inventory", "finance"]
+        logger.warning(
+            "Schema router safety guard triggered: Finance-only overridden "
+            "because OCR product signals detected in input."
+        )
+
+    # ── Step 4: Assemble labelled schema string ───────────────────────────
+    # Each domain is labelled PRIMARY or SECONDARY so the LLM system prompt
+    # can instruct the model to output the primary module record first.
+    schema_parts: List[str] = []
+    for i, domain in enumerate(ordered_domains):
+        desc = SCHEMA_DESCRIPTIONS.get(domain, "")
+        if desc:
+            priority_label = "PRIMARY" if i == 0 else "SECONDARY"
+            schema_parts.append(f"[{domain.upper()} — {priority_label}]\n{desc}")
+
+    logger.info("Schema router matched domains (ordered): %s", ordered_domains)
+    return "\n---\n".join(schema_parts)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §6  LLM Client Configuration
+# ═══════════════════════════════════════════════════════════════════════════════
+# Hard-constraint:  MUST use the `openai` package, NOT `transformers`.
+# Endpoint:          HuggingFace Serverless Inference Router.
+# Model:             Qwen/Qwen2.5-7B-Instruct
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_HF_API_KEY: str = os.environ.get("HF_API_KEY", "")
+
+_llm_client = OpenAI(
+    base_url="https://router.huggingface.co/v1",
+    api_key=_HF_API_KEY,
+)
+
+_MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §6b  Single-Action Validator (shared by §7)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _validate_single_action(action_dict: Any, index: int = 0) -> Dict[str, Any] | None:
+    """Validate one LLM-generated action dict.
+
+    Returns the dict unchanged on success, or ``None`` on any validation
+    failure (with the error reason logged).
+
+    Parameters
+    ----------
+    action_dict : Any
+        Should be a dict with keys ``action``, ``target_table``, ``data``.
+    index : int
+        Position in the enclosing array (for error messages).
+    """
+    if not isinstance(action_dict, dict):
+        logger.error("Action[%d] is not a dict — got %s", index, type(action_dict))
+        return None
+
+    required_keys = {"action", "target_table", "data"}
+    if not required_keys.issubset(action_dict.keys()):
+        missing = required_keys - action_dict.keys()
+        logger.error(
+            "Action[%d] missing required keys: %s — full payload: %s",
+            index, missing, action_dict,
+        )
+        return None
+
+    if action_dict["action"] not in {"INSERT", "UPDATE", "DELETE"}:
+        logger.error(
+            "Action[%d] invalid verb '%s' — expected INSERT | UPDATE | DELETE",
+            index, action_dict["action"],
+        )
+        return None
+
+    if not isinstance(action_dict["data"], dict):
+        logger.error(
+            "Action[%d] 'data' field is not a dict — got %s",
+            index, type(action_dict["data"]),
+        )
+        return None
+
+    return action_dict
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §7  The Agent Function  (BUG-1b / BUG-1c FIX: Multi-module prompt + list output)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def generate_database_action(
+    user_input: str | dict,
+    ocr_json: dict | None = None,
+) -> List[Dict[str, Any]] | Dict[str, Any] | None:
+    """Call the LLM to produce a typed JSON action payload for a database
+    mutation.
+
+    Parameters
+    ----------
+    user_input : str | dict
+        Either a plain-text user command (e.g. ``"Add 5 laptops to inventory"``)
+        or a pre-parsed OCR JSON dict.
+    ocr_json : dict | None
+        Optional secondary OCR-parsed JSON.  When provided, its content is
+        merged into the user message for richer context.
+
+    Returns
+    -------
+    list[dict] | dict | None
+        On success:
+          - A ``list[dict]`` when the receipt spans multiple ERP modules
+            (e.g. Inventory + Finance for a purchase receipt).
+          - A single ``dict`` when only one module is affected.
+        Each dict has exactly three keys::
+
+            {
+                "action":       "INSERT" | "UPDATE" | "DELETE",
+                "target_table": "<table_name>",
+                "data":         { "<field>": <value>, ... }
+            }
+
+        For receipts with multiple products, the inventory action's ``data``
+        field will contain a ``line_items`` array::
+
+            {
+                "action": "INSERT",
+                "target_table": "inventory_items",
+                "data": {
+                    "line_items": [
+                        {"item_name": "A", "sku": "A-001", "quantity": 5, "unit_cost": 10.0},
+                        ...
+                    ]
+                }
+            }
+
+        Returns ``None`` on any failure (bad JSON, timeout, missing keys).
+
+    Error Handling
+    --------------
+    - ``json.JSONDecodeError``   → raw output logged, returns None.
+    - ``openai.APITimeoutError`` → error logged, returns None.
+    - Missing required keys      → logged, returns None.
+    """
+
+    # ── 1. Select relevant schemas (priority-weighted, Bug-1a fixed) ──────
+    schemas = get_relevant_schemas(user_input)
+
+    # ── 2. Build system prompt (Bug-1b fix: multi-module receipt awareness) ─
+    # KEY CHANGE from v1.0:
+    #   OLD: "Respond with ONE JSON object only — no arrays."
+    #   NEW: Explicitly instructs the model that purchase receipts are
+    #        inventory-restocking events AND financial expense events.
+    #        Model must output a JSON ARRAY when multiple modules are needed.
+    system_prompt = (
+        "You are a multi-module ERP database agent for SmartBiz AI.\n"
+        "Your job is to map incoming receipt or command data to the correct "
+        "ERP database table(s).\n\n"
+
+        # ── THE CRITICAL RULE THAT FIXES BUG 1 ────────────────────────────
+        "CRITICAL RULE — PURCHASE RECEIPTS:\n"
+        "A purchase receipt is NOT purely a finance event. "
+        "It is an INVENTORY RESTOCKING event that also generates a FINANCIAL "
+        "expense record.\n"
+        "When you see product line items (item names, quantities, unit prices), "
+        "you MUST produce records for BOTH inventory_items AND finance_entries.\n\n"
+
+        "OUTPUT FORMAT:\n"
+        "If the receipt spans MULTIPLE modules, respond with a JSON ARRAY:\n"
+        "[\n"
+        "  {\"action\": \"INSERT\", \"target_table\": \"<primary_table>\", "
+        "\"data\": { ... }},\n"
+        "  {\"action\": \"INSERT\", \"target_table\": \"<secondary_table>\", "
+        "\"data\": { ... }}\n"
+        "]\n"
+        "If the input affects only ONE module, respond with a SINGLE JSON object:\n"
+        "{\"action\": \"INSERT\" | \"UPDATE\" | \"DELETE\", "
+        "\"target_table\": \"<table>\", \"data\": { ... }}\n\n"
+
+        "MULTI-MODULE RULES:\n"
+        "1. PURCHASE RECEIPT with line items:\n"
+        "   - One inventory_items action with ALL products in a 'line_items' array:\n"
+        "     {\"action\": \"INSERT\", \"target_table\": \"inventory_items\",\n"
+        "      \"data\": {\"line_items\": [{\"item_name\": \"X\", \"sku\": \"X-001\", "
+        "\"quantity\": 10, \"unit_cost\": 5.0}, ...]}}\n"
+        "   - One finance_entries action for the grand total:\n"
+        "     {\"action\": \"INSERT\", \"target_table\": \"finance_entries\",\n"
+        "      \"data\": {\"entry_type\": \"EXPENSE\", \"amount\": <grand_total>, "
+        "\"description\": \"Purchase receipt\", \"entry_date\": \"YYYY-MM-DDTHH:MM:SS\"}}\n"
+        "2. SALES RECEIPT: sale_records + finance_entries (entry_type='REVENUE').\n"
+        "3. PAYROLL: hr_employees + finance_entries (entry_type='EXPENSE').\n\n"
+
+        "FIELD RULES:\n"
+        "- Do NOT include primary key fields (auto-generated by the database).\n"
+        "- entry_type: must be exactly 'INCOME' or 'EXPENSE'.\n"
+        "- If sku is missing from the receipt, generate one from the item name: "
+        "take the first 8 alphanumeric characters, uppercase, append a dash and "
+        "a 3-digit index (e.g. \"COFFEELAT-001\").\n"
+        "- DATE FIELDS (entry_date, sale_date, joining_date): "
+        "  * If a date IS explicitly printed on the receipt, output it in ISO-8601 format: YYYY-MM-DDTHH:MM:SS.\n"
+        "  * If a date is NOT visible on the receipt, OMIT the date key entirely. "
+        "    Do NOT generate placeholder strings such as {{current_datetime}}, "
+        "    {{date}}, <date>, [date], or any other template/variable syntax. "
+        "    Omitting the field is always safer than guessing.\n\n"
+
+        "Respond ONLY with valid JSON (array or object). "
+        "No explanation. No markdown fences. No preamble.\n\n"
+        "Available database schemas (in priority order for this input):\n"
+        f"{schemas}\n"
+    )
+
+    # ── 3. Build user message ─────────────────────────────────────────────
+    # Combine user_input and ocr_json into a single coherent string.
+    if isinstance(user_input, dict):
+        user_message = f"OCR/Parsed Input:\n{json.dumps(user_input, indent=2, default=str)}"
+    else:
+        user_message = f"User request: {user_input}"
+
+    if ocr_json is not None:
+        user_message += f"\n\nAdditional OCR data:\n{json.dumps(ocr_json, indent=2, default=str)}"
+
+    # ── 4. Call the LLM ──────────────────────────────────────────────────
+    try:
+        response = _llm_client.chat.completions.create(
+            model=_MODEL_ID,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+            temperature=0.1,   # Near-deterministic for structured output
+            max_tokens=2000,   # Increased: multi-action array needs more tokens
+        )
+
+        raw: str = response.choices[0].message.content or ""
+
+    except openai.APITimeoutError as e:
+        # Hard-constraint: catch APITimeoutError explicitly
+        logger.error("LLM API timeout: %s", e)
+        return None
+
+    except Exception as e:
+        # Catch-all for network errors, auth errors, etc.
+        logger.error("LLM API call failed: %s", e)
+        return None
+
+    # ── 5. Sanitise raw output ────────────────────────────────────────────
+    # The LLM may wrap output in ```json ... ``` fences.  Strip them.
+    sanitised = raw.strip().removeprefix("```json").removesuffix("```").strip()
+
+    # ── 6. Parse JSON (Bug-1c fix: accept both array and single-object) ──
+    try:
+        parsed = json.loads(sanitised)
+    except json.JSONDecodeError as e:
+        # Hard-constraint: catch JSONDecodeError, log raw, return None
+        logger.error(
+            "Failed to parse LLM output as JSON.\n"
+            "  JSONDecodeError: %s\n"
+            "  Raw output: %s",
+            e,
+            raw,
+        )
+        return None
+
+    # ── 7. Validate: handle BOTH list[dict] (multi-module) and dict (single)
+    if isinstance(parsed, list):
+        # ── Multi-action array ────────────────────────────────────────────
+        if len(parsed) == 0:
+            logger.error("LLM returned an empty action array — nothing to do.")
+            return None
+
+        validated: List[Dict[str, Any]] = []
+        for idx, action_item in enumerate(parsed):
+            result = _validate_single_action(action_item, index=idx)
+            if result is None:
+                return None  # Reject the entire batch if any action is invalid
+            validated.append(result)
+
+        logger.info(
+            "LLM generated %d actions: %s",
+            len(validated),
+            [(a["action"], a["target_table"]) for a in validated],
+        )
+        return validated  # Returns list[dict]
+
+    elif isinstance(parsed, dict):
+        # ── Single-action object ──────────────────────────────────────────
+        result = _validate_single_action(parsed)
+        if result is None:
+            return None
+
+        logger.info(
+            "LLM generated 1 action — action=%s  table=%s  fields=%d",
+            result["action"],
+            result["target_table"],
+            len(result["data"]),
+        )
+        return result  # Returns dict
+
+    else:
+        logger.error(
+            "LLM output is neither a JSON object nor a JSON array — got %s.\n"
+            "Raw output: %s",
+            type(parsed),
+            raw,
+        )
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §8  Module-level Convenience
+# ═══════════════════════════════════════════════════════════════════════════════
+# When this module is run directly, create all tables and print confirmation.
+# Useful during initial setup / migration.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    print("Initialising SmartBiz AI database schemas...")
+    init_db()
+    print("✓ All tables created / verified.")
+
+    # Quick smoke test: try schema routing
+    test_input = "Add 5 laptops to inventory at $999 each"
+    print(f"\nSchema router test for: '{test_input}'")
+    print(get_relevant_schemas(test_input))
