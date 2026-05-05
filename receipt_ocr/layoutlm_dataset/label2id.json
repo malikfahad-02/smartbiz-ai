@@ -1,0 +1,11 @@
+{
+  "B-PRODUCT_NAME": 0,
+  "B-QUANTITY": 1,
+  "B-TOTAL_PRICE": 2,
+  "B-UNIT_PRICE": 3,
+  "I-PRODUCT_NAME": 4,
+  "I-QUANTITY": 5,
+  "I-TOTAL_PRICE": 6,
+  "I-UNIT_PRICE": 7,
+  "O": 8
+}

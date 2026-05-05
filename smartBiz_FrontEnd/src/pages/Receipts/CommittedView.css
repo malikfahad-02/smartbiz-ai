@@ -1,0 +1,89 @@
+.committed-view {
+  display: flex;
+  justify-content: center;
+}
+
+.committed-card {
+  width: 100%;
+  max-width: 550px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-xl);
+  text-align: center;
+  padding: var(--space-2xl) !important;
+  position: relative;
+  overflow: hidden;
+}
+
+.committed-icon-wrap {
+  width: 80px;
+  height: 80px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+}
+
+.committed-icon-wrap.success {
+  background: rgba(16, 185, 129, 0.15);
+  color: var(--color-success);
+}
+
+.committed-icon-wrap.discarded {
+  background: rgba(239, 68, 68, 0.15);
+  color: var(--color-error);
+}
+
+.committed-icon-wrap svg {
+  width: 48px;
+  height: 48px;
+}
+
+/* Confetti */
+.confetti-container {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  pointer-events: none;
+}
+
+.confetti-particle {
+  position: absolute;
+}
+
+/* Info */
+.committed-info h2 {
+  font-size: 1.5rem;
+  margin-bottom: var(--space-sm);
+}
+
+.committed-info p {
+  font-size: 0.9375rem;
+}
+
+/* Details */
+.committed-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: var(--space-md);
+  background: rgba(16, 185, 129, 0.05);
+  border: 1px solid rgba(16, 185, 129, 0.15);
+  border-radius: var(--radius-md);
+}
+
+.committed-detail-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+}
+
+.committed-detail-check {
+  color: var(--color-success);
+  font-weight: 600;
+}

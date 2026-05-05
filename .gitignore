@@ -1,0 +1,71 @@
+# ─── Environment & Secrets ───────────────────────────────────────────────────
+.env
+.env.local
+.env.*.local
+*.env
+
+# ─── Python ──────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+*.pyo
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+*.whl
+*.spec
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# ─── Database ────────────────────────────────────────────────────────────────
+*.db
+*.sqlite
+*.sqlite3
+*.sql.backup
+
+# ─── ML / Model artifacts ────────────────────────────────────────────────────
+# Keep config JSONs but ignore large binary model/optimizer files
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.onnx
+*.pkl
+*.pickle
+rng_state.pth
+optimizer.pt
+scaler.pt
+scheduler.pt
+
+# Training dataset (large, not for repo)
+receipt_ocr/layoutlm_dataset/encoded/
+archive (3)/images/
+archive (3)/boxes/
+
+# ─── Logs & temp ─────────────────────────────────────────────────────────────
+*.log
+*.tmp
+logs/
+receipt_ocr/reports/
+receipt_ocr/invoices/
+
+# ─── Node / Frontend ─────────────────────────────────────────────────────────
+node_modules/
+dist/
+.cache/
+*.tsbuildinfo
+
+# ─── IDE ─────────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,151 @@
+.hitl-container {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+}
+
+.hitl-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+}
+
+.hitl-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 1.25rem;
+}
+
+.hitl-title svg {
+  width: 22px;
+  height: 22px;
+  color: var(--accent-blue-light);
+}
+
+.hitl-subtitle {
+  font-size: 0.875rem;
+  color: var(--text-tertiary);
+  margin-top: 4px;
+}
+
+/* Action Card */
+.hitl-actions-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.hitl-action-card {
+  overflow: hidden;
+}
+
+.hitl-action-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--space-md);
+}
+
+.hitl-action-badges {
+  display: flex;
+  gap: var(--space-sm);
+}
+
+.hitl-action-label {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+/* Table */
+.hitl-table-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.hitl-table {
+  width: 100%;
+}
+
+.hitl-table th {
+  font-size: 0.6875rem;
+  padding: 8px 12px;
+  text-transform: capitalize;
+}
+
+.hitl-table td {
+  padding: 4px 6px;
+}
+
+.hitl-cell-input {
+  width: 100%;
+  padding: 8px 10px;
+  background: var(--bg-tertiary);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: 0.8125rem;
+  font-family: var(--font-family);
+  transition: border-color var(--transition-fast);
+}
+
+.hitl-cell-input:focus {
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.1);
+}
+
+.hitl-cell-input[type="number"] {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.hitl-row-delete {
+  width: 30px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  transition: all var(--transition-fast);
+}
+
+.hitl-row-delete:hover {
+  background: rgba(239, 68, 68, 0.1);
+  color: var(--color-error);
+}
+
+.hitl-row-delete svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* Flat Fields */
+.hitl-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: var(--space-md);
+}
+
+.hitl-field .input-label {
+  text-transform: capitalize;
+}
+
+/* Buttons */
+.hitl-buttons {
+  display: flex;
+  gap: var(--space-md);
+  justify-content: center;
+  padding-top: var(--space-md);
+}
+
+@media (max-width: 600px) {
+  .hitl-buttons {
+    flex-direction: column;
+  }
+
+  .hitl-fields {
+    grid-template-columns: 1fr;
+  }
+}

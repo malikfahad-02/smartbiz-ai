@@ -1,0 +1,1127 @@
+"""
+database_execution.py â€” Transactional database execution for SmartBiz AI.
+
+Public functions:
+    execute_sale_cascade(data, session) -> dict
+    execute_inventory_upsert(data, session) -> dict
+    execute_single_action(action_dict) -> dict
+    execute_orm_action(actions) -> dict
+
+All functions return {"ok": bool, "message": str, ...}.
+All queries are parameterised via SQLAlchemy / SQLModel â€” no raw string interpolation.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime
+from typing import Any, Dict, List, Optional
+
+from sqlmodel import Session, col, select
+from sqlalchemy import func, asc
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.sql.expression import nulls_last
+
+from database_agent import (
+    engine,
+    get_session,
+    InventoryItem,
+    SaleRecord,
+    FinanceEntry,
+    HREmployee,
+    AttendanceLog,
+    LeaveRequest,
+    Customer,
+)
+
+logger = logging.getLogger(__name__)
+
+_TABLE_MAP: Dict[str, type] = {
+    "inventory_items": InventoryItem,
+    "sale_records":    SaleRecord,
+    "finance_entries": FinanceEntry,
+    "hr_employees":    HREmployee,
+    "attendance_logs": AttendanceLog,
+    "leave_requests":  LeaveRequest,
+    "customers":       Customer,
+}
+
+_COLUMN_TYPES: Dict[str, Dict[str, type]] = {
+    "inventory_items": {
+        "item_name": str, "sku": str, "quantity": int,
+        "unit_cost": float, "reorder_level": int,
+        "batch_number": str, "expiry_date": str,
+    },
+    "sale_records": {
+        "customer_name": str, "quantity_sold": int,
+        "sale_price": float, "sale_date": str,
+    },
+    "finance_entries": {
+        "entry_type": str, "amount": float,
+        "expense_category": str,
+        "description": str, "entry_date": str, "created_at": str,
+    },
+    "hr_employees": {
+        "full_name": str, "department": str,
+        "salary": float, "base_salary": float,
+        "is_active": bool, "joining_date": str,
+    },
+    "attendance_logs": {
+        "employee_id": int, "date": str, "status": str,
+        "created_at": str,
+    },
+    "leave_requests": {
+        "employee_id": int, "start_date": str, "end_date": str,
+        "reason": str, "is_paid_leave": bool, "status": str,
+        "created_at": str,
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _safe_cast(value: Any, target_type: type) -> Any:
+    """Cast *value* to *target_type*; raise ValueError on failure."""
+    if value is None:
+        return None
+    if target_type is bool and isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes", "y"}:
+            return True
+        if lowered in {"false", "0", "no", "n"}:
+            return False
+    try:
+        return target_type(value)
+    except (ValueError, TypeError) as e:
+        raise ValueError(
+            f"Cannot convert {value!r} ({type(value).__name__}) to {target_type.__name__}: {e}"
+        ) from e
+
+
+def _cast_fields(target_table: str, data: dict) -> dict:
+    """Return a copy of *data* with fields cast to the expected types."""
+    type_map = _COLUMN_TYPES.get(target_table, {})
+    cast: dict = {}
+    for field, value in data.items():
+        if value == "" or value is None:
+            cast[field] = None
+        elif field in type_map:
+            cast[field] = _safe_cast(value, type_map[field])
+        else:
+            cast[field] = value
+    return cast
+
+
+def _sanitize_data(data: dict) -> dict:
+    """Strip hallucinated placeholders and coerce numeric strings."""
+    sanitized: dict = {}
+    _date_suffixes = ("_date", "_at", "_time", "date", "datetime")
+    _num_fragments = (
+        "amount", "price", "cost", "total", "salary", "wage",
+        "tax", "discount", "quantity", "rate", "pct",
+    )
+
+    for field, value in data.items():
+        fl = field.lower()
+
+        # Guard: customer_id must be an int; if LLM sends a name string, drop it.
+        if fl == "customer_id" and isinstance(value, str):
+            try:
+                sanitized[field] = int(value)
+            except (ValueError, TypeError):
+                sanitized[field] = None
+            continue
+
+        if isinstance(value, str) and ("{{" in value or "}}" in value or value.strip().startswith("<")):
+            if any(fl.endswith(s) or fl == s.lstrip("_") for s in _date_suffixes):
+                sanitized[field] = datetime.now().isoformat()
+            else:
+                sanitized[field] = None
+            continue
+
+        if isinstance(value, str) and value.strip():
+            if any(frag in fl for frag in _num_fragments):
+                # Strip common LLM symbol hallucinations before casting.
+                cleaned = value.replace("%", "").replace("$", "").replace(",", "").strip()
+                try:
+                    sanitized[field] = float(cleaned)
+                    continue
+                except ValueError:
+                    pass
+
+        sanitized[field] = value
+    return sanitized
+
+
+# ---------------------------------------------------------------------------
+# Fuzzy inventory lookup helpers
+# ---------------------------------------------------------------------------
+def _strip_plural(name: str) -> str:
+    """Return *name* with a common English plural suffix stripped.
+
+    Strip order (to avoid over-stripping short words):
+      'ies' → 'y'  (e.g. batteries → battery)
+      'es'  → ''   (e.g. boxes → box)
+      's'   → ''   (e.g. phones → phone)
+    Only strips when the result would still be ≥ 3 characters.
+    """
+    lname = name.strip().lower()
+    if lname.endswith("ies") and len(lname) > 4:
+        return name.strip()[:-3] + "y"
+    if lname.endswith("es") and len(lname) > 4:
+        return name.strip()[:-2]
+    if lname.endswith("s") and len(lname) > 3:
+        return name.strip()[:-1]
+    return name.strip()
+
+
+def _fuzzy_find_inventory_batches(item_name: str, db_session: Session) -> list:
+    """Find in-stock InventoryItem batches for *item_name* using a 3-pass
+    fuzzy search so that plural/casing variations never cause a false miss.
+
+    Pass 1 — exact case-insensitive ILIKE (e.g. "Samsung Phones" → ilike)
+    Pass 2 — plural-stripped ILIKE       (e.g. "Samsung Phone")
+    Pass 3 — wildcard substring ILIKE    (e.g. "%Samsung Phone%")
+
+    Always calls ``expire_all()`` first so SQLAlchemy discards any cached
+    identity-map objects and issues a fresh SELECT to PostgreSQL.
+
+    Returns the matched batch list (may be empty if all passes fail).
+    """
+    # Guarantee a fresh read — discard any objects cached from earlier in this session.
+    db_session.expire_all()
+
+    _order = (
+        nulls_last(asc(col(InventoryItem.expiry_date))),  # earliest expiry first; NULLs last
+        asc(col(InventoryItem.created_at)),               # FIFO fallback
+        asc(col(InventoryItem.item_id)),                  # final tiebreaker
+    )
+
+    def _run(pattern: str) -> list:
+        return list(db_session.exec(
+            select(InventoryItem)
+            .where(col(InventoryItem.item_name).ilike(pattern))
+            .where(InventoryItem.quantity > 0)
+            .order_by(*_order)
+        ).all())
+
+    # Pass 1: exact ILIKE
+    clean = item_name.strip()
+    batches = _run(clean)
+    if batches:
+        return batches
+
+    # Pass 2: strip trailing plural suffix and retry
+    singular = _strip_plural(clean)
+    if singular != clean:
+        batches = _run(singular)
+        if batches:
+            return batches
+
+    # Pass 3: wildcard substring on the (already de-pluralised) name
+    batches = _run(f"%{singular}%")
+    return batches
+
+
+# ---------------------------------------------------------------------------
+# FIFO inventory deduction — spans multiple batches
+# ---------------------------------------------------------------------------
+def _deduct_inventory_fifo(item_name: str, quantity_to_deduct: int, db_session: Session) -> dict:
+    """Deduct *quantity_to_deduct* units of *item_name* across all batches using
+    FIFO order: earliest expiry_date first (NULLs last), then oldest by created_at,
+    finally by item_id as a tiebreaker.
+
+    Delegates item lookup to ``_fuzzy_find_inventory_batches`` which handles
+    plural/casing variations and forces a fresh DB read via ``expire_all()``.
+
+    Does NOT commit — the caller is responsible for the transaction boundary.
+    Returns {"success": bool, "fifo_deductions": list | None, "error": str | None}.
+    """
+    batches = _fuzzy_find_inventory_batches(item_name, db_session)
+
+    if not batches:
+        return {
+            "success": False,
+            "fifo_deductions": None,
+            "error": f"Item '{item_name}' not found in inventory.",
+        }
+
+    total_available = sum(b.quantity for b in batches)
+    if total_available < quantity_to_deduct:
+        return {
+            "success": False,
+            "fifo_deductions": None,
+            "error": (
+                f"Insufficient stock for '{item_name}'. "
+                f"Requested: {quantity_to_deduct}, Available: {total_available} "
+                f"across {len(batches)} batch(es)."
+            ),
+        }
+
+    remaining = quantity_to_deduct
+    depleted: List[dict] = []
+
+    for batch in batches:
+        if remaining <= 0:
+            break
+        deduct = min(batch.quantity, remaining)
+        batch.quantity -= deduct
+        remaining -= deduct
+        db_session.add(batch)
+        depleted.append({
+            "batch_number": batch.batch_number,
+            "item_id": batch.item_id,
+            "deducted": deduct,
+            "remaining_in_batch": batch.quantity,
+        })
+
+    return {"success": True, "fifo_deductions": depleted, "error": None}
+
+
+# ---------------------------------------------------------------------------
+# Objective 2 — Sales cascade (atomic multi-step transaction)
+# ---------------------------------------------------------------------------
+def execute_sale_cascade(data: dict, session: Session) -> dict:
+    """Execute a full sales cascade inside an existing session/transaction.
+
+    Steps: FIFO deduct across batches -> insert sale record -> insert finance entry.
+    Returns {"ok": bool, "message": str, "sale_data": dict | None}.
+    """
+    item_name = data.get("item_name", "")
+    quantity_sold = int(data.get("quantity_sold", 0))
+
+    if not item_name or quantity_sold <= 0:
+        return {"ok": False, "message": "item_name and a positive quantity_sold are required."}
+
+    # Step 1 -- FIFO deduction across all matching batches
+    fifo_result = _deduct_inventory_fifo(item_name, quantity_sold, session)
+    if not fifo_result["success"]:
+        return {"ok": False, "message": fifo_result["error"]}
+
+    # Step 2 -- Resolve item_id + unit_cost from the first deducted batch (FK anchor)
+    first_batch_id: Optional[int] = None
+    unit_cost: float = 0.0
+    if fifo_result["fifo_deductions"]:
+        first_item_id = fifo_result["fifo_deductions"][0]["item_id"]
+        anchor = session.exec(
+            select(InventoryItem).where(InventoryItem.item_id == first_item_id)
+        ).first()
+        if anchor:
+            first_batch_id = anchor.item_id
+            unit_cost = anchor.unit_cost or 0.0
+
+    total_amount = quantity_sold * unit_cost
+
+    # Step 3 -- Insert sale record
+    sale = SaleRecord(
+        item_id=first_batch_id,
+        customer_name=data.get("customer_name") or "Walk-in",
+        quantity_sold=quantity_sold,
+        sale_price=total_amount,
+        sale_date=datetime.now(),
+    )
+    session.add(sale)
+
+    # Step 4 -- Insert finance entry
+    fin = FinanceEntry(
+        entry_type="REVENUE",
+        amount=total_amount,
+        description=f"Sale: {item_name} x {quantity_sold}",
+        entry_date=datetime.now(),
+    )
+    session.add(fin)
+
+    # Caller commits the session (or rolls back on exception).
+    return {
+        "ok": True,
+        "message": (
+            f"Sale recorded: {item_name} x {quantity_sold} @ {unit_cost:.2f} = {total_amount:.2f}. "
+            f"Inventory deducted via FIFO across {len(fifo_result['fifo_deductions'])} batch(es)."
+        ),
+        "sale_data": {
+            "item_name": item_name,
+            "quantity_sold": quantity_sold,
+            "unit_cost": unit_cost,
+            "total_amount": total_amount,
+            "fifo_deductions": fifo_result["fifo_deductions"],
+        },
+    }
+
+# ---------------------------------------------------------------------------
+# Objective 3 â€” Inventory upsert (no duplicate items)
+# ---------------------------------------------------------------------------
+def execute_inventory_upsert(data: dict, session: Session) -> dict:
+    """Insert or update inventory. Returns {"ok": bool, "message": str, "is_update": bool}."""
+    item_name = data.get("item_name", "")
+    if not item_name:
+        return {"ok": False, "message": "item_name is required for inventory insert."}
+
+    # Check existence by item_name (case-insensitive)
+    stmt = select(InventoryItem).where(func.lower(InventoryItem.item_name) == item_name.strip().lower())
+    existing = session.exec(stmt).first()
+
+    new_qty = int(data.get("quantity", 0) or 0)
+
+    if existing is not None:
+        # Upsert: accumulate quantity, refresh optional fields
+        existing.quantity = (existing.quantity or 0) + new_qty
+        if data.get("unit_cost") is not None:
+            existing.unit_cost = float(data["unit_cost"])
+        if data.get("reorder_level") is not None:
+            existing.reorder_level = int(data["reorder_level"])
+        # Phase 1 fields: update batch/expiry if provided
+        if data.get("batch_number") is not None:
+            existing.batch_number = data["batch_number"]
+        if data.get("expiry_date") is not None:
+            existing.expiry_date = _parse_expiry_date(data["expiry_date"])
+        return {
+            "ok": True,
+            "message": (
+                f"Updated existing item '{item_name}': "
+                f"quantity += {new_qty} (now {existing.quantity})."
+            ),
+            "is_update": True,
+        }
+    else:
+        # ── Phase 1 enterprise fields — safe extraction with defaults ────────
+        batch_number  = data.get("batch_number")            # str or None
+        raw_expiry    = data.get("expiry_date")             # str, date, or None
+        reorder_level = data.get("reorder_level", 10)       # int, default 10
+
+        expiry_date = _parse_expiry_date(raw_expiry)
+
+        # Explicit constructor — never **data unpacking so these fields can't
+        # be silently dropped by a missing key.
+        record = InventoryItem(
+            item_name     = item_name,
+            sku           = data.get("sku") or _auto_sku(item_name),
+            quantity      = new_qty,
+            unit_cost     = float(data.get("unit_cost") or 0),
+            reorder_level = int(reorder_level) if reorder_level is not None else 10,
+            batch_number  = batch_number,
+            expiry_date   = expiry_date,
+        )
+        session.add(record)
+        return {
+            "ok": True,
+            "message": f"New item '{item_name}' added to inventory with quantity {new_qty}.",
+            "is_update": False,
+        }
+
+
+def generate_new_sku(item_name: str) -> str:
+    """Generate a unique sequential SKU like CUP-001, CUP-002, etc."""
+    import re as _re
+    clean = _re.sub(r"[^A-Za-z0-9]", "", item_name).upper()
+    prefix = clean[:4] if len(clean) >= 4 else (clean or "ITEM")
+
+    with get_session() as session:
+        # Find existing SKUs with the same prefix
+        stmt = select(InventoryItem).where(
+            col(InventoryItem.sku).like(f"{prefix}-%")
+        )
+        existing = session.exec(stmt).all()
+
+        max_num = 0
+        for inv in existing:
+            # Extract the numeric suffix from e.g. "CUP-003"
+            parts = inv.sku.rsplit("-", 1)
+            if len(parts) == 2:
+                try:
+                    max_num = max(max_num, int(parts[1]))
+                except ValueError:
+                    pass
+
+        return f"{prefix}-{max_num + 1:03d}"
+
+
+def enrich_inventory_payload(payload: dict) -> dict:
+    """Auto-fill missing SKU and unit_cost from the DB for inventory payloads.
+
+    For INSERT actions: mutates payload["data"] in place.
+    For UPDATE actions: uses payload["conditions"] to look up the item and
+        enriches payload["new_data"] with any missing values.
+    Always sets payload["_ui_message"] at the top level for the HITL banner.
+    """
+    action = (payload.get("action") or "INSERT").upper()
+
+    if action == "UPDATE":
+        # For UPDATE, find item_name from conditions (the WHERE clause)
+        conditions = payload.get("conditions", {})
+        item_name = conditions.get("item_name", "")
+        if not item_name:
+            return payload  # Cannot enrich without a name lookup key
+
+        new_data = payload.get("new_data", {})
+
+        with get_session() as session:
+            existing = session.exec(
+                select(InventoryItem).where(col(InventoryItem.item_name).ilike(item_name))
+            ).first()
+
+            if existing:
+                if not new_data.get("sku"):
+                    new_data["sku"] = existing.sku
+                if new_data.get("unit_cost") is None and "unit_cost" not in new_data:
+                    new_data["unit_cost"] = existing.unit_cost
+                cur_qty = existing.quantity or 0
+                new_qty = int(new_data.get("quantity", 0) or 0)
+                payload["_ui_message"] = (
+                    f"Updating '{existing.item_name}' (current stock: {cur_qty}). "
+                    f"Auto-filled missing values from database."
+                    + (f" New quantity will be {new_qty}." if new_qty > 0 else "")
+                )
+            else:
+                payload["_ui_message"] = (
+                    f"No existing record found for '{item_name}'. "
+                    "Please verify the item name in the conditions."
+                )
+
+        payload["new_data"] = new_data
+        return payload
+
+    # INSERT / DELETE path (original logic)
+    data = payload.get("data", {})
+    item_name = data.get("item_name", "")
+    if not item_name:
+        return payload
+
+    with get_session() as session:
+        # Case-insensitive lookup
+        stmt = select(InventoryItem).where(
+            col(InventoryItem.item_name).ilike(item_name)
+        )
+        existing = session.exec(stmt).first()
+
+        if existing:
+            # Item exists: auto-fill from historical data
+            if not data.get("sku"):
+                data["sku"] = existing.sku
+            if data.get("unit_cost") is None:
+                data["unit_cost"] = existing.unit_cost
+            if data.get("reorder_level") is None:
+                data["reorder_level"] = existing.reorder_level
+            # Normalise item_name to the canonical DB spelling
+            data["item_name"] = existing.item_name
+            cur_qty = existing.quantity or 0
+            new_qty = int(data.get("quantity", 0) or 0)
+            data["_ui_message"] = (
+                f"Item already exists (current stock: {cur_qty}). "
+                f"Auto-filled SKU and unit cost from database. "
+                + (f"Adding {new_qty} units will bring total to {cur_qty + new_qty}."
+                   if new_qty > 0 else "Confirm to update.")
+            )
+        else:
+            # New item: generate a unique SKU
+            if not data.get("sku"):
+                data["sku"] = generate_new_sku(item_name)
+            data["_ui_message"] = (
+                "New item detected. Generated SKU: "
+                + data["sku"]
+                + ". Please provide unit cost."
+            )
+
+    payload["data"] = data
+    # Also expose _ui_message at the top level for the frontend HITL modal
+    if data.get("_ui_message"):
+        payload["_ui_message"] = data["_ui_message"]
+    return payload
+
+
+def _auto_sku(name: str) -> str:
+    import re as _re
+    base = _re.sub(r"[^A-Za-z0-9]", "", name).upper()[:8] or "ITEM"
+    return f"{base}-001"
+
+
+def _parse_expiry_date(raw) -> date | None:
+    """Safely convert raw to a Python date.
+
+    Handles three cases:
+      - None / empty string  → None (non-perishable, no crash)
+      - Already a date obj   → returned as-is
+      - ISO string           → parsed via date.fromisoformat()
+    Malformed strings are silently stored as None rather than crashing.
+    """
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, date):
+        return raw
+    try:
+        return date.fromisoformat(str(raw).strip()[:10])
+    except (ValueError, TypeError):
+        logger.warning("_parse_expiry_date: could not parse %r — storing NULL", raw)
+        return None
+
+
+def execute_batch_inventory(payload: dict) -> dict:
+    """Execute a batch_inventory OCR payload.
+
+    Handles two transaction_type values:
+      "add"    — upsert each item into inventory_items (with batch/expiry)
+      "deduct" — FIFO deduction for each item + sale_record insert + finance entry
+
+    Returns {"ok": bool, "message": str}.
+    """
+    items: list[dict] = payload.get("data", [])
+    tx_type: str = (payload.get("transaction_type") or "add").strip().lower()
+
+    if not items:
+        return {"ok": False, "message": "No items provided in the batch_inventory payload."}
+    if tx_type not in ("add", "deduct"):
+        return {"ok": False, "message": f"Unknown transaction_type '{tx_type}'. Expected 'add' or 'deduct'."}
+
+    messages: list[str] = []
+
+    if tx_type == "add":
+        # Upsert every item into inventory_items — persists batch/expiry data
+        with get_session() as session:
+            for item in items:
+                item_data = {
+                    "item_name":    item.get("item_name", ""),
+                    "quantity":     item.get("quantity", 0),
+                    "unit_cost":    item.get("unit_cost", 0.0),
+                    "batch_number": item.get("batch_number"),
+                    "expiry_date":  item.get("expiry_date"),
+                    "reorder_level": item.get("reorder_level", 10),
+                    "sku":          item.get("sku"),
+                }
+                result = execute_inventory_upsert(_sanitize_data(item_data), session)
+                if not result["ok"]:
+                    session.rollback()
+                    return result
+                messages.append(result["message"])
+            session.commit()
+
+    else:  # "deduct" — FIFO deduction cascade for each item
+        with get_session() as session:
+            for item in items:
+                item_name   = item.get("item_name", "")
+                qty_to_deduct = int(item.get("quantity", 0) or 0)
+
+                if not item_name or qty_to_deduct <= 0:
+                    continue
+
+                # FIFO deduction across batches
+                fifo_result = _deduct_inventory_fifo(item_name, qty_to_deduct, session)
+                if not fifo_result["success"]:
+                    session.rollback()
+                    return {"ok": False, "message": fifo_result["error"]}
+
+                # Determine unit_cost from the first deducted batch
+                unit_cost: float = float(item.get("unit_cost") or 0.0)
+                if unit_cost == 0.0 and fifo_result["fifo_deductions"]:
+                    first_id = fifo_result["fifo_deductions"][0]["item_id"]
+                    anchor = session.exec(
+                        select(InventoryItem).where(InventoryItem.item_id == first_id)
+                    ).first()
+                    if anchor:
+                        unit_cost = float(anchor.unit_cost or 0.0)
+
+                sale_price = round(unit_cost * qty_to_deduct, 2)
+
+                # Insert sale record
+                sale = SaleRecord(
+                    item_id       = fifo_result["fifo_deductions"][0]["item_id"],
+                    customer_name = item.get("customer_name") or "Walk-in",
+                    quantity_sold = qty_to_deduct,
+                    sale_price    = sale_price,
+                    sale_date     = datetime.utcnow(),
+                )
+                session.add(sale)
+
+                # Insert finance entry
+                finance = FinanceEntry(
+                    entry_type        = "Income",
+                    amount            = sale_price,
+                    description       = f"Sale of {qty_to_deduct}x {item_name} (OCR receipt, FIFO deduction)",
+                    entry_date        = datetime.utcnow(),
+                    expense_category  = None,
+                )
+                session.add(finance)
+
+                messages.append(
+                    f"Deducted {qty_to_deduct}x '{item_name}' via FIFO; "
+                    f"sale recorded at {sale_price:.2f}."
+                )
+
+            session.commit()
+
+    return {
+        "ok": True,
+        "message": " | ".join(messages) if messages else f"Batch {tx_type} completed (no items processed).",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Generic single-action executor
+# ---------------------------------------------------------------------------
+def execute_single_action(action_dict: dict) -> dict:
+    """Execute one action dict. Returns {"ok": bool, "message": str}."""
+    from pydantic import ValidationError
+
+    action = action_dict.get("action", "INSERT").upper()
+    target_table = action_dict.get("target_table", "")
+    data = action_dict.get("data", {})
+
+    model_cls = _TABLE_MAP.get(target_table)
+    if model_cls is None:
+        return {"ok": False, "message": f"Unknown table '{target_table}'."}
+
+    data = _sanitize_data(data)
+    try:
+        cast_data = _cast_fields(target_table, data)
+    except ValueError as e:
+        return {"ok": False, "message": f"Type-cast error: {e}"}
+
+    try:
+        with get_session() as session:
+            if action == "INSERT":
+                # Route to specialised handlers
+                if target_table == "sale_records":
+                    # ── Phase 2: enriched sales cascade (FIFO + tax + PDF) ───────────
+                    item_name     = cast_data.get("item_name") or cast_data.get("product_name")
+                    quantity_sold = int(cast_data.get("quantity_sold") or cast_data.get("quantity") or 0)
+                    unit_price    = float(cast_data.get("unit_price") or cast_data.get("unit_cost") or 0)
+                    customer_id   = cast_data.get("customer_id")
+                    customer_name = cast_data.get("customer_name") or None
+                    discount_pct  = float(cast_data.get("discount_applied") or cast_data.get("discount_pct") or 0)
+                    tax_rate      = float(cast_data.get("tax_rate", 0))
+
+                    if not item_name or quantity_sold <= 0:
+                        return {"ok": False, "message": "item_name and quantity_sold are required for a sale."}
+
+                    # ── Resolve item_name → item_id + authoritative unit_cost ────────
+                    inv_batches = _fuzzy_find_inventory_batches(item_name, session)
+                    if not inv_batches:
+                        return {"ok": False, "message": f"Item '{item_name}' not found in inventory. Please add it first."}
+                    # Use the first (FIFO) batch to resolve canonical name, id, and price
+                    canonical_item    = inv_batches[0]
+                    target_item_id    = canonical_item.item_id
+                    canonical_name    = canonical_item.item_name
+                    # If unit_price was stripped by the frontend (UI_ONLY), fall back to inventory cost
+                    if unit_price <= 0:
+                        unit_price = float(canonical_item.unit_cost or 0)
+
+                    # Server-side financial calculations -- never trust frontend totals
+                    subtotal        = round(quantity_sold * unit_price, 2)
+                    discount_amount = round(subtotal * (discount_pct / 100), 2)
+                    taxable_amount  = subtotal - discount_amount
+                    tax_amount      = round(taxable_amount * (tax_rate / 100), 2)
+                    grand_total     = round(taxable_amount + tax_amount, 2)
+
+                    # FIFO inventory deduction (reuses inv_batches already loaded above)
+                    fifo_result = _deduct_inventory_fifo(
+                        item_name=item_name,
+                        quantity_to_deduct=quantity_sold,
+                        db_session=session,
+                    )
+                    if not fifo_result["success"]:
+                        return {"ok": False, "message": fifo_result["error"]}
+
+                    # Insert sale record with resolved item_id
+                    new_sale = SaleRecord(
+                        item_id          = target_item_id,
+                        item_name        = canonical_name,
+                        customer_name    = customer_name,
+                        quantity_sold    = quantity_sold,
+                        unit_price       = unit_price,
+                        sale_price       = grand_total,  # populate legacy column too
+                        customer_id      = int(customer_id) if customer_id else None,
+                        subtotal         = subtotal,
+                        discount_applied = discount_amount,
+                        tax_rate         = tax_rate,
+                        tax_amount       = tax_amount,
+                        grand_total      = grand_total,
+                    )
+                    session.add(new_sale)
+                    session.flush()  # assigns new_sale.sale_id without committing yet
+
+                    # Auto-sync to finance table
+                    finance_entry = FinanceEntry(
+                        entry_type       = "REVENUE",
+                        amount           = grand_total,
+                        expense_category = "Sales",
+                        description      = (
+                            f"Sale #{new_sale.sale_id} \u2014 {quantity_sold}x {item_name} "
+                            f"(Discount: ${discount_amount}, Tax: {tax_rate}%)"
+                        ),
+                    )
+                    session.add(finance_entry)
+
+                    # Single commit covers FIFO deduction + sale insert + finance entry
+                    session.commit()
+                    session.refresh(new_sale)
+
+                    # Fetch customer data for PDF (outside the committed transaction)
+                    customer_data = {}
+                    if customer_id:
+                        customer = session.get(Customer, int(customer_id))
+                        if customer:
+                            customer_data = customer.dict()
+
+                    # Generate PDF -- failure NEVER rolls back the committed sale
+                    from invoice_service import generate_invoice_pdf
+                    pdf_filename = generate_invoice_pdf(
+                        sale_data={
+                            "id":               new_sale.sale_id,
+                            "subtotal":         subtotal,
+                            "discount_applied": discount_amount,
+                            "tax_rate":         tax_rate,
+                            "tax_amount":       tax_amount,
+                            "grand_total":      grand_total,
+                        },
+                        customer_data=customer_data,
+                        items=[{
+                            "item_name":  item_name,
+                            "quantity":   quantity_sold,
+                            "unit_price": unit_price,
+                            "subtotal":   subtotal,
+                        }],
+                    )
+
+                    # Persist PDF filename (separate commit -- not financial data)
+                    if pdf_filename:
+                        new_sale.pdf_filename = pdf_filename
+                        session.add(new_sale)
+                        session.commit()
+
+                    return {
+                        "ok":              True,
+                        "sale_id":         new_sale.sale_id,
+                        "grand_total":     grand_total,
+                        "subtotal":        subtotal,
+                        "discount_amount": discount_amount,
+                        "tax_amount":      tax_amount,
+                        "fifo_deductions": fifo_result.get("fifo_deductions", []),
+                        "pdf_url":         f"/api/invoices/{pdf_filename}" if pdf_filename else None,
+                        "message":         f"Sale #{new_sale.sale_id} recorded. Grand Total: ${grand_total:.2f}.",
+                    }
+
+                if target_table == "inventory_items":
+                    result = execute_inventory_upsert(cast_data, session)
+                    if not result["ok"]:
+                        session.rollback()
+                        return result
+                    session.commit()
+                    return result
+
+                # ── HR employees: explicit extraction so salary/is_active are never dropped ──
+                if target_table == "hr_employees":
+                    salary_val      = float(cast_data.get("salary") or cast_data.get("base_salary") or 0.0)
+                    base_salary_val = float(cast_data.get("base_salary") or cast_data.get("salary") or 0.0)
+                    raw_active      = cast_data.get("is_active")
+                    is_active_val   = bool(raw_active) if raw_active is not None else True
+                    jd_raw          = cast_data.get("joining_date")
+                    joining_dt: datetime = jd_raw if isinstance(jd_raw, datetime) else datetime.utcnow()
+                    record = HREmployee(
+                        full_name    = cast_data.get("full_name", "Unknown"),
+                        department   = cast_data.get("department"),
+                        salary       = salary_val,
+                        base_salary  = base_salary_val,
+                        is_active    = is_active_val,
+                        joining_date = joining_dt,
+                    )
+                    session.add(record)
+                    session.commit()
+                    return {"ok": True, "message": f"Employee '{record.full_name}' added (salary: {salary_val:.2f}, active: {is_active_val})."}
+
+                # ── Leave request: resolve employee_name → employee_id, cascade is_active ──
+                if target_table == "leave_requests":
+                    employee_name = (
+                        cast_data.pop("employee_name", None)
+                        or cast_data.pop("full_name", None)
+                    )
+                    if not employee_name:
+                        return {"ok": False, "message": "employee_name is required to log a leave request."}
+
+                    # Fuzzy name lookup (case-insensitive contains)
+                    emp_query = select(HREmployee).where(
+                        func.lower(HREmployee.full_name).contains(employee_name.strip().lower())
+                    )
+                    employee = session.exec(emp_query).first()
+                    if not employee:
+                        return {"ok": False, "message": f"Employee '{employee_name}' not found. Check the name and try again."}
+
+                    # Parse dates
+                    def _parse_date(val) -> date:
+                        if isinstance(val, date): return val
+                        if isinstance(val, str): return date.fromisoformat(val[:10])
+                        raise ValueError(f"Invalid date: {val}")
+
+                    try:
+                        start_dt = _parse_date(cast_data.get("start_date"))
+                        end_dt   = _parse_date(cast_data.get("end_date"))
+                    except (ValueError, TypeError) as exc:
+                        return {"ok": False, "message": f"Date error: {exc}. Use YYYY-MM-DD format."}
+
+                    # Cascade: mark employee inactive
+                    employee.is_active = False
+                    session.add(employee)
+
+                    # Insert leave record
+                    leave_rec = LeaveRequest(
+                        employee_id  = employee.employee_id,
+                        start_date   = start_dt,
+                        end_date     = end_dt,
+                        reason       = cast_data.get("reason") or None,
+                        is_paid_leave= bool(cast_data.get("is_paid_leave", False)),
+                        status       = cast_data.get("status") or "Pending",
+                    )
+                    session.add(leave_rec)
+                    session.commit()
+                    return {
+                        "ok": True,
+                        "message": (
+                            f"Leave request logged for {employee.full_name} "
+                            f"({start_dt} – {end_dt}). Employee marked as inactive."
+                        ),
+                    }
+
+                # Generic INSERT (finance_entries, attendance_logs, etc.)
+                # Remove keys the model does not accept
+                clean = {k: v for k, v in cast_data.items() if v is not None or k in ("description", "department")}
+                record = model_cls(**clean)
+                session.add(record)
+                session.commit()
+                return {"ok": True, "message": f"Inserted into {target_table}."}
+
+            elif action == "UPDATE":
+                # --- conditions + new_data UPDATE schema ---
+                conditions = action_dict.get("conditions") or action_dict.get("identifier") or {}
+                new_data = action_dict.get("new_data") or {}
+
+                # Backward compat: fall back to cast_data (legacy "data" field)
+                if not new_data and cast_data:
+                    new_data = dict(cast_data)
+
+                if not conditions:
+                    return {"ok": False, "message": "UPDATE requires a non-empty 'conditions' dict."}
+                if not new_data:
+                    return {"ok": False, "message": "UPDATE requires a non-empty 'new_data' dict."}
+
+                # Sanitize and cast both dicts
+                conditions = _sanitize_data(conditions)
+                new_data = _sanitize_data(new_data)
+                try:
+                    conditions = _cast_fields(target_table, conditions)
+                except ValueError:
+                    pass
+                try:
+                    new_data = _cast_fields(target_table, new_data)
+                except ValueError:
+                    pass
+
+                # Build WHERE clause — case-insensitive for strings, exact for others
+                query = select(model_cls)
+                for col_name, col_value in conditions.items():
+                    if not hasattr(model_cls, col_name):
+                        return {"ok": False, "message": f"Column '{col_name}' does not exist on table '{target_table}'."}
+                    column = getattr(model_cls, col_name)
+                    if isinstance(col_value, str):
+                        query = query.where(func.lower(column) == col_value.strip().lower())
+                    else:
+                        query = query.where(column == col_value)
+
+                record = session.exec(query).first()
+                if not record:
+                    return {"ok": False, "message": f"No record found in '{target_table}' matching: {conditions}"}
+
+                # Apply new_data as SET clause
+                updated_fields = []
+                for col_name, col_value in new_data.items():
+                    if not hasattr(record, col_name):
+                        return {"ok": False, "message": f"Column '{col_name}' does not exist on table '{target_table}'."}
+                    if col_value is not None:
+                        setattr(record, col_name, col_value)
+                        updated_fields.append(col_name)
+                if not updated_fields:
+                    return {"ok": False, "message": "No fields to update (all values were empty)."}
+                session.add(record)
+                session.commit()
+                session.refresh(record)
+                return {"ok": True, "message": f"Updated {target_table}: changed {', '.join(updated_fields)}."}
+
+            elif action == "DELETE":
+                if not cast_data:
+                    return {"ok": False, "message": "DELETE requires at least one identifying field."}
+
+                # Build WHERE clause — case-insensitive for strings, exact for others
+                query = select(model_cls)
+                for col_name, col_value in cast_data.items():
+                    if not hasattr(model_cls, col_name):
+                        return {"ok": False, "message": f"Column '{col_name}' does not exist on table '{target_table}'."}
+                    column = getattr(model_cls, col_name)
+                    if isinstance(col_value, str):
+                        query = query.where(func.lower(column) == col_value.strip().lower())
+                    else:
+                        query = query.where(column == col_value)
+
+                objs = session.exec(query).all()
+                if not objs:
+                    return {"ok": False, "message": f"No records in '{target_table}' matching: {cast_data}"}
+                for obj in objs:
+                    session.delete(obj)
+                session.commit()
+                return {"ok": True, "message": f"Deleted {len(objs)} record(s) from {target_table}."}
+
+            else:
+                return {"ok": False, "message": f"Unknown action '{action}'."}
+
+    except ValidationError as ve:
+        return {"ok": False, "message": f"Validation error: {ve}"}
+    except OperationalError as oe:
+        return {"ok": False, "message": f"Database connection error: {oe}"}
+    except Exception as exc:
+        logger.error("execute_single_action failed: %s", exc, exc_info=True)
+        return {"ok": False, "message": f"Unexpected error: {type(exc).__name__}: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# Batch executor (handles list[dict] and line_items)
+# ---------------------------------------------------------------------------
+def execute_orm_action(actions: list | dict) -> dict:
+    """Execute a confirmed payload. Returns {"ok": bool, "message": str}."""
+    if isinstance(actions, dict):
+        # ── New OCR batch format ────────────────────────────────────────────
+        if actions.get("target_table") == "batch_inventory":
+            return execute_batch_inventory(actions)
+        actions = [actions]
+
+    if not actions:
+        return {"ok": False, "message": "Empty action list."}
+
+    messages: list[str] = []
+    for action_dict in actions:
+        data = action_dict.get("data", {})
+
+        # Expand line_items into individual inserts
+        if "line_items" in data and isinstance(data["line_items"], list):
+            shared = {k: v for k, v in data.items() if k != "line_items"}
+            for item in data["line_items"]:
+                merged = {**shared, **item}
+                sub = {
+                    "action": action_dict.get("action", "INSERT"),
+                    "target_table": action_dict.get("target_table", ""),
+                    "data": merged,
+                }
+                result = execute_single_action(sub)
+                if not result["ok"]:
+                    return result
+                messages.append(result["message"])
+        else:
+            result = execute_single_action(action_dict)
+            if not result["ok"]:
+                return result
+            # For sale_records, forward the full result so pdf_url/sale_id
+            # reach the frontend via result.data — do not collapse to {ok, message}
+            if action_dict.get("target_table") == "sale_records" and result.get("ok"):
+                return result
+            messages.append(result["message"])
+
+    return {"ok": True, "message": " | ".join(messages)}
+
+
+# ---------------------------------------------------------------------------
+# Sale preview helper (used by app.py before HITL popup)
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Fix 3: Bulk unit-cost lookup for receipt line-items
+# ---------------------------------------------------------------------------
+def lookup_unit_costs(line_items: list[dict]) -> list[dict]:
+    """Enrich line_items with unit_cost from inventory DB.
+
+    For each item whose unit_cost is 0 or None, try to find a match by item_name.
+    Also computes item_total = quantity * unit_cost.
+    """
+    if not line_items:
+        return line_items
+    try:
+        with get_session() as session:
+            for item in line_items:
+                name = item.get("item_name", "")
+                if not name:
+                    continue
+                # Only lookup if unit_cost is missing or zero
+                if item.get("unit_cost") in (None, 0, 0.0, ""):
+                    stmt = select(InventoryItem).where(InventoryItem.item_name == name)
+                    inv = session.exec(stmt).first()
+                    if inv and inv.unit_cost:
+                        item["unit_cost"] = float(inv.unit_cost)
+                # Compute total
+                qty = float(item.get("quantity", 0) or 0)
+                cost = float(item.get("unit_cost", 0) or 0)
+                item["item_total"] = round(qty * cost, 2)
+    except Exception as exc:
+        logger.warning("lookup_unit_costs failed: %s", exc)
+    return line_items
+
+
+def preview_sale(item_name: str, quantity_sold: int) -> dict:
+    """Lookup inventory and return preview data for the HITL form.
+
+    Returns {"ok": bool, "message": str, "preview": dict | None}.
+    """
+    if not item_name or quantity_sold <= 0:
+        return {"ok": False, "message": "item_name and positive quantity required.", "preview": None}
+
+    try:
+        with get_session() as session:
+            # 3-pass fuzzy lookup (same strategy as _fuzzy_find_inventory_batches)
+            inv = None
+            for pattern in [
+                item_name,
+                _strip_plural(item_name.strip()),
+                f"%{_strip_plural(item_name.strip())}%",
+            ]:
+                stmt = (
+                    select(InventoryItem)
+                    .where(col(InventoryItem.item_name).ilike(pattern))
+                    .where(InventoryItem.quantity > 0)
+                )
+                inv = session.exec(stmt).first()
+                if inv:
+                    break
+            if inv is None:
+                return {"ok": False, "message": f"Item '{item_name}' not found in inventory.", "preview": None}
+            if inv.quantity < quantity_sold:
+                return {
+                    "ok": False,
+                    "message": f"Insufficient stock: {inv.quantity} available, {quantity_sold} requested.",
+                    "preview": None,
+                }
+            unit_cost = inv.unit_cost or 0.0
+            total = quantity_sold * unit_cost
+            return {
+                "ok": True,
+                "message": "Preview ready.",
+                "preview": {
+                    "item_name": item_name,
+                    "item_id": inv.item_id,
+                    "quantity_sold": quantity_sold,
+                    "unit_cost": unit_cost,
+                    "total_amount": total,
+                    "current_stock": inv.quantity,
+                    "stock_after_sale": inv.quantity - quantity_sold,
+                },
+            }
+    except Exception as exc:
+        return {"ok": False, "message": f"Lookup error: {exc}", "preview": None}
+
+
+# ---------------------------------------------------------------------------
+# Inventory upsert preview helper (used by app.py before HITL popup)
+# ---------------------------------------------------------------------------
+def preview_inventory_upsert(item_name: str) -> dict:
+    """Check if item exists. Returns {"exists": bool, "current_quantity": int | None}."""
+    try:
+        with get_session() as session:
+            stmt = select(InventoryItem).where(InventoryItem.item_name == item_name)
+            inv = session.exec(stmt).first()
+            if inv:
+                return {"exists": True, "current_quantity": inv.quantity, "sku": inv.sku}
+            return {"exists": False, "current_quantity": None, "sku": None}
+    except Exception:
+        return {"exists": False, "current_quantity": None, "sku": None}
