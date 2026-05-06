@@ -1,0 +1,531 @@
+/* ============================================
+   AttendancePage.css — Premium dark-mode styles
+   ============================================ */
+
+.attendance-page {
+  padding: 24px;
+  max-width: 1200px;
+  margin: 0 auto;
+}
+
+/* ── Header ─────────────────────────────────── */
+
+.attendance-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 24px;
+}
+
+.attendance-title {
+  font-size: 1.5rem;
+  font-weight: 800;
+  color: var(--text-primary, #f1f5f9);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+}
+
+.attendance-title-icon {
+  width: 28px;
+  height: 28px;
+  color: #3b82f6;
+}
+
+.attendance-subtitle {
+  font-size: 0.82rem;
+  color: var(--text-muted, rgba(255,255,255,0.45));
+  margin: 4px 0 0;
+}
+
+.attendance-save-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 22px;
+  background: linear-gradient(135deg, #3b82f6, #2563eb);
+  color: #fff;
+  border: none;
+  border-radius: 10px;
+  font-weight: 700;
+  font-size: 0.88rem;
+  cursor: pointer;
+  transition: all 0.2s;
+  box-shadow: 0 4px 16px rgba(59, 130, 246, 0.3);
+}
+
+.attendance-save-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 24px rgba(59, 130, 246, 0.4);
+}
+
+.attendance-save-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* ── Controls Bar (Date + Stats) ──────────── */
+
+.attendance-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.attendance-date-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.date-nav-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: rgba(255,255,255,0.06);
+  border: 1px solid rgba(255,255,255,0.1);
+  color: var(--text-secondary, #94a3b8);
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.date-nav-btn:hover {
+  background: rgba(59, 130, 246, 0.15);
+  color: #3b82f6;
+  border-color: rgba(59, 130, 246, 0.3);
+}
+
+.date-picker-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.attendance-date-input {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255,255,255,0.12);
+  background: rgba(255,255,255,0.06);
+  color: #f1f5f9;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  color-scheme: dark;
+  outline: none;
+  transition: border-color 0.2s;
+  min-width: 160px;
+}
+
+.attendance-date-input:focus {
+  border-color: #3b82f6;
+}
+
+.date-display {
+  display: none;
+}
+
+.date-today-btn {
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  color: #60a5fa;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.2s;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.date-today-btn:hover {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(59, 130, 246, 0.4);
+}
+
+/* Stats Chips */
+
+.attendance-stats {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.stat-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 10px;
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.08);
+  font-size: 0.78rem;
+}
+
+.stat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.stat-label {
+  color: var(--text-muted, rgba(255,255,255,0.5));
+  font-weight: 500;
+}
+
+.stat-value {
+  color: var(--text-primary, #f1f5f9);
+  font-weight: 800;
+  font-size: 0.88rem;
+}
+
+/* ── Quick Actions ────────────────────────── */
+
+.attendance-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.actions-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted, rgba(255,255,255,0.4));
+}
+
+.action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+  border: 1px solid rgba(255,255,255,0.1);
+  background: rgba(255,255,255,0.04);
+  color: var(--text-secondary, #94a3b8);
+}
+
+.action-btn:hover {
+  background: rgba(255,255,255,0.08);
+}
+
+.action-present:hover {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.3);
+  color: #34d399;
+}
+
+.action-absent:hover {
+  background: rgba(239, 68, 68, 0.1);
+  border-color: rgba(239, 68, 68, 0.3);
+  color: #f87171;
+}
+
+.action-refresh:hover {
+  background: rgba(59, 130, 246, 0.1);
+  border-color: rgba(59, 130, 246, 0.3);
+  color: #60a5fa;
+}
+
+/* ── Attendance Grid Card ─────────────────── */
+
+.attendance-grid-card {
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.attendance-loading,
+.attendance-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 64px 24px;
+  color: var(--text-muted, rgba(255,255,255,0.4));
+  gap: 12px;
+}
+
+.attendance-loading {
+  gap: 10px;
+  flex-direction: row;
+  font-size: 0.9rem;
+}
+
+.empty-icon {
+  font-size: 2.5rem;
+}
+
+.attendance-empty p {
+  margin: 0;
+  font-size: 0.92rem;
+}
+
+.empty-sub {
+  font-size: 0.78rem !important;
+  color: var(--text-muted, rgba(255,255,255,0.3));
+}
+
+/* Table */
+
+.attendance-table-wrap {
+  overflow-x: auto;
+}
+
+.attendance-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.attendance-table thead th {
+  padding: 14px 16px;
+  text-align: left;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted, rgba(255,255,255,0.45));
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  white-space: nowrap;
+}
+
+.attendance-table tbody tr {
+  transition: background 0.15s;
+  border-bottom: 1px solid rgba(255,255,255,0.04);
+}
+
+.attendance-table tbody tr:hover {
+  background: rgba(255,255,255,0.03);
+}
+
+.attendance-table tbody tr.row-marked {
+  background: rgba(255,255,255,0.02);
+}
+
+.attendance-table tbody td {
+  padding: 12px 16px;
+  font-size: 0.88rem;
+  color: var(--text-secondary, #cbd5e1);
+  vertical-align: middle;
+}
+
+.cell-index {
+  color: var(--text-muted, rgba(255,255,255,0.3));
+  font-family: var(--font-mono, monospace);
+  font-size: 0.78rem;
+}
+
+.cell-name {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.emp-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-weight: 800;
+  font-size: 0.85rem;
+  flex-shrink: 0;
+}
+
+.emp-info {
+  display: flex;
+  flex-direction: column;
+}
+
+.emp-name {
+  font-weight: 700;
+  color: var(--text-primary, #f1f5f9);
+  font-size: 0.9rem;
+}
+
+.emp-id {
+  font-size: 0.7rem;
+  color: var(--text-muted, rgba(255,255,255,0.35));
+  font-family: var(--font-mono, monospace);
+}
+
+.cell-dept {
+  font-size: 0.82rem;
+}
+
+.text-muted {
+  color: var(--text-muted, rgba(255,255,255,0.25));
+}
+
+/* Status Badge */
+
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.status-unmarked {
+  font-size: 0.75rem;
+  color: var(--text-muted, rgba(255,255,255,0.3));
+  font-style: italic;
+}
+
+/* Action Buttons */
+
+.cell-actions {
+  text-align: center;
+}
+
+.action-btns {
+  display: flex;
+  gap: 6px;
+  justify-content: center;
+}
+
+.mark-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255,255,255,0.1);
+  background: rgba(255,255,255,0.04);
+  color: var(--text-muted, rgba(255,255,255,0.45));
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+  white-space: nowrap;
+}
+
+.mark-btn:hover {
+  background: rgba(255,255,255,0.08);
+  color: var(--text-secondary, #94a3b8);
+}
+
+.mark-btn-active {
+  font-weight: 700;
+}
+
+.mark-btn-label {
+  display: inline;
+}
+
+/* ── Sticky Footer Save Bar ───────────────── */
+
+.attendance-footer-bar {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding: 14px 24px;
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.95), rgba(15, 23, 42, 0.99));
+  border-top: 1px solid rgba(59, 130, 246, 0.2);
+  backdrop-filter: blur(12px);
+  z-index: 100;
+  animation: slideUp 0.3s ease-out;
+}
+
+@keyframes slideUp {
+  from { transform: translateY(100%); opacity: 0; }
+  to   { transform: translateY(0);    opacity: 1; }
+}
+
+.footer-bar-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+}
+
+.footer-bar-count {
+  font-weight: 800;
+  color: #60a5fa;
+}
+
+.footer-bar-label {
+  color: var(--text-muted, rgba(255,255,255,0.5));
+}
+
+.footer-save-btn {
+  box-shadow: 0 4px 20px rgba(59, 130, 246, 0.35);
+}
+
+/* ── Spin animation ───────────────────────── */
+
+.spin {
+  animation: spinAnim 1s linear infinite;
+}
+
+@keyframes spinAnim {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+
+/* ── Responsive ───────────────────────────── */
+
+@media (max-width: 768px) {
+  .attendance-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .attendance-stats {
+    justify-content: center;
+  }
+
+  .attendance-actions {
+    justify-content: center;
+  }
+
+  .mark-btn-label {
+    display: none;
+  }
+
+  .action-btns {
+    gap: 4px;
+  }
+
+  .mark-btn {
+    padding: 6px 8px;
+  }
+
+  .attendance-header {
+    flex-direction: column;
+    gap: 12px;
+  }
+}

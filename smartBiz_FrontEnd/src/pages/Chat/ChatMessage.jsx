@@ -7,14 +7,16 @@ import Button from '@/components/UI/Button';
 import { HiOutlineCheck, HiOutlineXMark } from 'react-icons/hi2';
 import './ChatMessage.css';
 
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
+
 function formatTime(ts) {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 // ─── Inline helper: single field input ───────────────────────────────────────
-﻿function FieldInput({ fieldKey, value, onChange }) {
-  const isDateField   = fieldKey.toLowerCase().includes('date');
-  const isBoolField   = typeof value === 'boolean' || fieldKey === 'is_active' || fieldKey === 'is_paid_leave';
+function FieldInput({ fieldKey, value, onChange }) {
+  const isDateField = fieldKey.toLowerCase().includes('date');
+  const isBoolField = typeof value === 'boolean' || fieldKey === 'is_active' || fieldKey === 'is_paid_leave';
   const isLeaveStatus = fieldKey === 'leave_status';
   const isNumberField = !isDateField && !isBoolField && !isLeaveStatus && typeof value === 'number';
 
@@ -68,8 +70,8 @@ function formatTime(ts) {
     value === null || value === undefined
       ? ''
       : typeof value === 'object'
-      ? JSON.stringify(value)
-      : value;
+        ? JSON.stringify(value)
+        : value;
 
   const displayVal = isDateField ? String(safeVal).slice(0, 10) : String(safeVal);
 
@@ -193,8 +195,50 @@ function BatchReceiptForm({ payload, onConfirm, onDiscard }) {
               </div>
             )}
           </div>
+
+          {/* Live line total — reacts to quantity / unit_cost changes */}
+          <div style={{
+            marginTop: '10px',
+            padding: '8px 12px',
+            background: 'rgba(59,130,246,0.08)',
+            border: '1px solid rgba(59,130,246,0.15)',
+            borderRadius: '8px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            fontSize: '0.85rem',
+          }}>
+            <span style={{ color: 'rgba(255,255,255,0.5)', fontWeight: 500 }}>
+              Line Total ({parseFloat(item.quantity || 0)} × {parseFloat(item.unit_cost || 0).toFixed(2)})
+            </span>
+            <span style={{ color: '#60a5fa', fontWeight: 700, fontSize: '0.95rem' }}>
+              ${(parseFloat(item.quantity || 0) * parseFloat(item.unit_cost || 0)).toFixed(2)}
+            </span>
+          </div>
         </div>
       ))}
+
+      {/* Receipt Grand Total — sum of all line totals */}
+      {items.length > 0 && (
+        <div style={{
+          background: 'rgba(16,185,129,0.08)',
+          border: '1px solid rgba(16,185,129,0.2)',
+          borderRadius: '10px',
+          padding: '14px 16px',
+          marginBottom: '14px',
+        }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', fontSize: '0.82rem', color: 'rgba(255,255,255,0.5)' }}>
+            <span>{items.length} item{items.length !== 1 ? 's' : ''}</span>
+            <span>Qty × Unit Cost</span>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: '1.05rem', borderTop: '1px solid rgba(16,185,129,0.2)', paddingTop: '10px' }}>
+            <span style={{ color: '#f1f5f9' }}>Receipt Total</span>
+            <span style={{ color: '#34d399', fontSize: '1.15rem' }}>
+              ${items.reduce((sum, it) => sum + (parseFloat(it.quantity || 0) * parseFloat(it.unit_cost || 0)), 0).toFixed(2)}
+            </span>
+          </div>
+        </div>
+      )}
 
       <div className="chat-action-buttons">
         <Button variant="success" size="sm" icon={HiOutlineCheck} onClick={handleConfirm}>
@@ -238,16 +282,16 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
     return Object.fromEntries(Object.entries(raw).filter(([k]) => !k.startsWith('_')));
   });
 
-  const [customers, setCustomers]     = useState([]);
-  const [customerId, setCustomerId]   = useState(payload?.data?.customer_id ?? '');
-  const [taxRate, setTaxRate]         = useState(payload?.data?.tax_rate ?? 0);
+  const [customers, setCustomers] = useState([]);
+  const [customerId, setCustomerId] = useState(payload?.data?.customer_id ?? '');
+  const [taxRate, setTaxRate] = useState(payload?.data?.tax_rate ?? 0);
   const [discountPct, setDiscountPct] = useState(payload?.data?.discount_applied ?? 0);
-  const [pdfUrl, setPdfUrl]           = useState(null);
+  const [pdfUrl, setPdfUrl] = useState(null);
 
   // Fetch customer list only for sales
   useEffect(() => {
     if (!isSale) return;
-    fetch('http://localhost:8000/api/customers')
+    fetch(`${API_BASE}/api/customers`)
       .then((r) => r.json())
       .then((data) => setCustomers(Array.isArray(data) ? data : []))
       .catch((err) => console.warn('[SingleItemForm] customers fetch failed:', err));
@@ -256,12 +300,12 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
   // Reactive totals — recalculate whenever any pricing input changes
   const [totals, setTotals] = useState({ subtotal: 0, discountAmt: 0, taxAmt: 0, grandTotal: 0 });
   useEffect(() => {
-    const qty      = parseFloat(formData?.quantity_sold ?? formData?.quantity ?? 0);
-    const price    = parseFloat(formData?.unit_price    ?? formData?.unit_cost ?? 0);
-    const sub      = Math.round(qty * price * 100) / 100;
-    const disc     = Math.round(sub * (parseFloat(discountPct) / 100) * 100) / 100;
-    const taxable  = sub - disc;
-    const tax      = Math.round(taxable * (parseFloat(taxRate) / 100) * 100) / 100;
+    const qty = parseFloat(formData?.quantity_sold ?? formData?.quantity ?? 0);
+    const price = parseFloat(formData?.unit_price ?? formData?.unit_cost ?? 0);
+    const sub = Math.round(qty * price * 100) / 100;
+    const disc = Math.round(sub * (parseFloat(discountPct) / 100) * 100) / 100;
+    const taxable = sub - disc;
+    const tax = Math.round(taxable * (parseFloat(taxRate) / 100) * 100) / 100;
     setTotals({ subtotal: sub, discountAmt: disc, taxAmt: tax, grandTotal: taxable + tax });
   }, [formData, discountPct, taxRate]);
   const { subtotal, discountAmt, taxAmt, grandTotal } = totals;
@@ -290,14 +334,14 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
         ...payload,
         data: {
           ...sanitized,
-          customer_id:      customerId || null,
-          tax_rate:         parseFloat(taxRate)     || 0,
+          customer_id: customerId || null,
+          tax_rate: parseFloat(taxRate) || 0,
           discount_applied: parseFloat(discountPct) || 0,
-          sale_price:       totals.grandTotal,  // always a clean float, never a formatted string
+          sale_price: totals.grandTotal,  // always a clean float, never a formatted string
         },
       };
       try {
-        const res = await fetch('http://localhost:8000/api/execute-action', {
+        const res = await fetch(`${API_BASE}/api/execute-action`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ payload: enriched }),
@@ -384,6 +428,8 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
       <div className="hitl-modal-body">
         {Object.keys(formData || {}).map((key) => {
           if (isSale && (key === 'discount_applied' || key === 'tax_rate')) return null;
+          // Hide sale_price for sales — it's computed as Grand Total from qty × unit_price
+          if (isSale && key === 'sale_price') return null;
           const rawVal = formData[key];
           return (
             <div key={key} style={{ marginBottom: '12px' }}>
@@ -499,45 +545,268 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
   );
 }
 
-// ─── Open Form action card ─────────────────────────────────────────────────────
-const FORM_LABELS = {
-  add_inventory: 'Add Inventory Item',
-  add_employee:  'Add Employee',
-  add_sale:      'Record Sale',
-  add_finance:   'Add Finance Entry',
-  add_leave:     'Submit Leave Request',
-  add_customer:  'Add Customer',
+// ─── Inline Form action card (renders fields directly in chat) ────────────────
+const INLINE_FORM_CONFIG = {
+  add_leave: {
+    title: 'Submit Leave Request',
+    table: 'leave_requests',
+    action: 'INSERT',
+    fields: [
+      { key: 'employee_name', label: 'Employee Name', type: 'text',     required: true },
+      { key: 'start_date',    label: 'Start Date',    type: 'date',     required: true },
+      { key: 'end_date',      label: 'End Date',      type: 'date',     required: true },
+      { key: 'reason',        label: 'Reason',        type: 'textarea' },
+      { key: 'is_paid_leave', label: 'Paid Leave',    type: 'boolean',  defaultValue: false },
+    ],
+  },
+  mark_attendance: {
+    title: 'Mark Attendance',
+    table: 'attendance_logs',
+    action: 'INSERT',
+    fields: [
+      { key: 'employee_name', label: 'Employee Name', type: 'text',   required: true },
+      { key: 'date',          label: 'Date',          type: 'date',   required: true },
+      { key: 'status',        label: 'Status',        type: 'select', options: ['Present', 'Absent', 'Leave'], required: true, defaultValue: 'Present' },
+    ],
+  },
+  add_inventory: {
+    title: 'Add Inventory Item',
+    table: 'inventory_items',
+    action: 'INSERT',
+    fields: [
+      { key: 'item_name',     label: 'Item Name',       type: 'text',   required: true },
+      { key: 'sku',           label: 'SKU',             type: 'text' },
+      { key: 'quantity',      label: 'Quantity',        type: 'number', defaultValue: 0 },
+      { key: 'unit_cost',     label: 'Unit Cost ($)',   type: 'number', defaultValue: 0 },
+      { key: 'reorder_level', label: 'Reorder Level',  type: 'number', defaultValue: 10 },
+      { key: 'batch_number',  label: 'Batch / Lot No.', type: 'text' },
+      { key: 'expiry_date',   label: 'Expiry Date',    type: 'date' },
+    ],
+  },
+  add_employee: {
+    title: 'Add Employee',
+    table: 'hr_employees',
+    action: 'INSERT',
+    fields: [
+      { key: 'full_name',    label: 'Full Name',       type: 'text',    required: true },
+      { key: 'department',   label: 'Department',      type: 'text' },
+      { key: 'base_salary',  label: 'Base Salary ($)', type: 'number',  defaultValue: 0 },
+      { key: 'joining_date', label: 'Joining Date',    type: 'date' },
+      { key: 'is_active',    label: 'Active',          type: 'boolean', defaultValue: true },
+    ],
+  },
+  add_finance: {
+    title: 'Add Finance Entry',
+    table: 'finance_entries',
+    action: 'INSERT',
+    fields: [
+      { key: 'entry_type',       label: 'Type',         type: 'select',  options: ['REVENUE', 'EXPENSE'], required: true },
+      { key: 'amount',           label: 'Amount ($)',   type: 'number',  defaultValue: 0 },
+      { key: 'expense_category', label: 'Category',    type: 'text' },
+      { key: 'description',      label: 'Description', type: 'textarea' },
+      { key: 'entry_date',       label: 'Date',         type: 'date' },
+    ],
+  },
+  add_customer: {
+    title: 'Add Customer',
+    table: 'customers',
+    action: 'INSERT',
+    fields: [
+      { key: 'full_name',    label: 'Full Name',   type: 'text', required: true },
+      { key: 'email',        label: 'Email',        type: 'email' },
+      { key: 'phone',        label: 'Phone',        type: 'text' },
+      { key: 'company_name', label: 'Company',      type: 'text' },
+      { key: 'address',      label: 'Address',      type: 'text' },
+    ],
+  },
 };
 
-function OpenFormCard({ form, prefilledData, onOpenForm }) {
-  const label = FORM_LABELS[form] || 'Open Form';
-  const hasPreFill = prefilledData && Object.keys(prefilledData).length > 0;
+function InlineFormField({ field, value, onChange }) {
+  const inputBase = {
+    width: '100%', padding: '8px 12px', borderRadius: '7px',
+    border: '1.5px solid rgba(255,255,255,0.12)', fontSize: '0.9rem',
+    boxSizing: 'border-box', background: '#1a2235', color: '#ffffff',
+    outline: 'none', colorScheme: 'dark',
+  };
+
+  if (field.type === 'boolean') {
+    const checked = value === true || value === 'true';
+    return (
+      <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', userSelect: 'none' }}>
+        <div
+          onClick={() => onChange(!checked)}
+          style={{
+            width: '44px', height: '24px', borderRadius: '12px',
+            background: checked ? '#3b82f6' : 'rgba(255,255,255,0.1)',
+            position: 'relative', transition: 'background 0.2s', flexShrink: 0, cursor: 'pointer',
+          }}
+        >
+          <div style={{
+            width: '18px', height: '18px', borderRadius: '50%', background: '#fff',
+            position: 'absolute', top: '3px', transition: 'left 0.2s',
+            left: checked ? '23px' : '3px',
+          }} />
+        </div>
+        <span style={{ fontSize: '0.88rem', color: checked ? '#60a5fa' : 'rgba(255,255,255,0.4)', fontWeight: 600 }}>
+          {checked ? 'Yes' : 'No'}
+        </span>
+      </label>
+    );
+  }
+
+  if (field.type === 'select') {
+    return (
+      <select
+        value={value ?? ''}
+        onChange={(e) => onChange(e.target.value)}
+        style={{ ...inputBase, appearance: 'auto', colorScheme: 'dark' }}
+      >
+        <option value="">— Select —</option>
+        {(field.options || []).map((opt) => (
+          <option key={opt} value={opt}>{opt}</option>
+        ))}
+      </select>
+    );
+  }
+
+  if (field.type === 'textarea') {
+    return (
+      <textarea
+        value={value ?? ''}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={field.placeholder || ''}
+        style={{ ...inputBase, resize: 'vertical', minHeight: '72px' }}
+      />
+    );
+  }
+
+  return (
+    <input
+      type={field.type === 'email' ? 'email' : field.type === 'date' ? 'date' : field.type === 'number' ? 'number' : 'text'}
+      value={value ?? ''}
+      onChange={(e) => {
+        const raw = e.target.value;
+        onChange(field.type === 'number' ? (raw === '' ? '' : Number(raw)) : raw);
+      }}
+      placeholder={field.placeholder || ''}
+      required={!!field.required}
+      style={inputBase}
+    />
+  );
+}
+
+function InlineFormCard({ form, prefilledData = {} }) {
+  const config = INLINE_FORM_CONFIG[form];
+  const [submitted, setSubmitted] = useState(false);
+  const [successMsg, setSuccessMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const buildInitial = () => {
+    if (!config) return {};
+    const init = {};
+    for (const f of config.fields) {
+      const preVal = prefilledData?.[f.key];
+      if (preVal !== undefined && preVal !== null && preVal !== '') {
+        init[f.key] = preVal;
+      } else if (f.defaultValue !== undefined) {
+        init[f.key] = f.defaultValue;
+      } else {
+        init[f.key] = f.type === 'boolean' ? false : '';
+      }
+    }
+    return init;
+  };
+
+  const [formData, setFormData] = useState(buildInitial);
+
+  if (!config) {
+    return (
+      <div className="chat-action-card">
+        <span style={{ color: 'rgba(255,255,255,0.5)', fontSize: '0.85rem' }}>Unknown form: {form}</span>
+      </div>
+    );
+  }
+
+  if (submitted) {
+    return (
+      <div className="chat-action-card" style={{ marginTop: '10px' }}>
+        <div style={{ textAlign: 'center', padding: '12px 0' }}>
+          <div style={{ fontSize: '1.5rem', marginBottom: '6px' }}>✅</div>
+          <div style={{ fontWeight: 700, color: '#34d399', fontSize: '0.95rem', marginBottom: '4px' }}>Saved!</div>
+          <div style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.85rem' }}>{successMsg}</div>
+        </div>
+      </div>
+    );
+  }
+
+  const handleSave = async () => {
+    for (const f of config.fields) {
+      if (f.required && (formData[f.key] === '' || formData[f.key] === null || formData[f.key] === undefined)) {
+        setErrorMsg(`"${f.label}" is required.`);
+        return;
+      }
+    }
+    setErrorMsg('');
+    setIsSubmitting(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/execute-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          payload: {
+            action: config.action,
+            target_table: config.table,
+            data: formData,
+          },
+        }),
+      });
+      const result = await res.json();
+      if (result.success && result.data?.ok) {
+        window.dispatchEvent(new CustomEvent('databaseUpdated'));
+        setSuccessMsg(result.data?.message || 'Record saved successfully.');
+        setSubmitted(true);
+      } else {
+        setErrorMsg(result.data?.message ?? result.error ?? 'Save failed. Please try again.');
+      }
+    } catch (err) {
+      setErrorMsg(`Network error — ${err.message}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   return (
     <div className="chat-action-card" style={{ marginTop: '10px' }}>
       <div className="chat-action-header">
-        <Badge variant="blue">Form</Badge>
-        <span className="chat-action-table">{label}</span>
+        <Badge variant="amber">Pending Action</Badge>
+        <span className="chat-action-table">{config.title}</span>
       </div>
-      {hasPreFill && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', margin: '8px 0' }}>
-          {Object.entries(prefilledData).map(([k, v]) => (
-            <span key={k} style={{
-              background: 'rgba(59,130,246,0.15)',
-              border: '1px solid rgba(59,130,246,0.3)',
-              borderRadius: '6px', padding: '3px 9px',
-              fontSize: '0.8rem', color: '#93c5fd',
-            }}>
-              {k.replace(/_/g, ' ')}: <strong>{String(v)}</strong>
-            </span>
-          ))}
+
+      <div className="hitl-modal-body">
+        {config.fields.map((field) => (
+          <div key={field.key} style={{ marginBottom: '12px' }}>
+            <label style={{ display: 'block', fontWeight: 600, marginBottom: '4px', fontSize: '0.72rem', textTransform: 'uppercase', letterSpacing: '0.05em', color: 'rgba(255,255,255,0.5)' }}>
+              {field.label}{field.required && <span style={{ color: '#f87171', marginLeft: '3px' }}>*</span>}
+            </label>
+            <InlineFormField
+              field={field}
+              value={formData[field.key]}
+              onChange={(v) => setFormData((prev) => ({ ...prev, [field.key]: v }))}
+            />
+          </div>
+        ))}
+      </div>
+
+      {errorMsg && (
+        <div style={{ color: '#f87171', fontSize: '0.85rem', marginBottom: '10px', padding: '8px 12px', background: 'rgba(248,113,113,0.08)', borderRadius: '7px', border: '1px solid rgba(248,113,113,0.2)' }}>
+          {errorMsg}
         </div>
       )}
-      <p style={{ fontSize: '0.85rem', color: 'rgba(255,255,255,0.55)', margin: '6px 0 12px' }}>
-        Click below to open the form{hasPreFill ? ' — known fields are pre-filled' : ''}.
-      </p>
+
       <div className="chat-action-buttons">
-        <Button variant="success" size="sm" icon={SquarePen} onClick={() => onOpenForm?.(form, prefilledData)}>
-          Open {label}
+        <Button variant="success" size="sm" icon={HiOutlineCheck} onClick={handleSave} disabled={isSubmitting}>
+          {isSubmitting ? 'Saving...' : 'Confirm'}
         </Button>
       </div>
     </div>
@@ -588,8 +857,8 @@ export default function ChatMessage({ message, pendingAction, onConfirm, onDisca
               {message.intent === 'read_db'
                 ? <><BarChart2 className="w-3.5 h-3.5" /> Database Query</>
                 : message.intent === 'open_form'
-                ? <><SquarePen className="w-3.5 h-3.5" /> Form Action</>
-                : <><PenLine className="w-3.5 h-3.5" /> Database Modify</>}
+                  ? <><SquarePen className="w-3.5 h-3.5" /> Form Action</>
+                  : <><PenLine className="w-3.5 h-3.5" /> Database Modify</>}
             </span>
           </Badge>
         )}
@@ -600,7 +869,7 @@ export default function ChatMessage({ message, pendingAction, onConfirm, onDisca
             <div className="proactive-alert-title">⚠️ Inventory Alerts</div>
             {message.proactive_alerts.map((alert, i) => {
               const text = alert && typeof alert === 'object' ? (alert.message ?? JSON.stringify(alert)) : String(alert ?? '');
-              const sev  = alert?.severity ?? 'warning';
+              const sev = alert?.severity ?? 'warning';
               return (
                 <div key={i} className={`proactive-alert-item proactive-alert-${sev}`}>
                   {sev === 'critical' ? '🔴' : '🟡'} {text}
@@ -645,59 +914,47 @@ export default function ChatMessage({ message, pendingAction, onConfirm, onDisca
             </div>
           )}
 
-          {!isUser && message.table_data && (
-            <DataTable tableData={message.table_data} onDownloadPdf={onDownloadPdf} pdfLoading={pdfLoading} />
-          )}
-
-          {!isUser && message.file_url && (
-            <div style={{ marginTop: '10px' }}>
-              <button
-                onClick={async () => {
-                  try {
-                    const res = await fetch(`http://localhost:8000${message.file_url}`);
-                    const blob = await res.blob();
-                    const url = window.URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = message.file_url.split('/').pop() || 'report.pdf';
-                    document.body.appendChild(a);
-                    a.click();
-                    a.remove();
-                    window.URL.revokeObjectURL(url);
-                  } catch (err) {
-                    console.error('Download failed', err);
-                  }
-                }}
-                style={{
-                  padding: '7px 16px',
-                  background: '#1565c0',
-                  color: '#fff',
-                  border: 'none',
-                  borderRadius: '7px',
-                  cursor: 'pointer',
-                  fontSize: '0.82rem',
-                  fontWeight: 700,
-                }}
-              >
-                ⬇ Download PDF Report
-              </button>
-            </div>
-          )}
         </div>
+
+        {/* Structured data table with backend PDF download button */}
+        {!isUser && message.table_data && (
+          <DataTable tableData={message.table_data} fileUrl={message.file_url || null} />
+        )}
+
+        {/* Standalone backend PDF link — shown only when there is no table_data */}
+        {!isUser && message.file_url && !message.table_data && (
+          <div style={{ marginTop: '4px' }}>
+            <a
+              href={`${API_BASE}${message.file_url}`}
+              download
+              style={{
+                display: 'inline-block',
+                padding: '7px 16px',
+                background: '#1565c0',
+                color: '#fff',
+                borderRadius: '7px',
+                textDecoration: 'none',
+                fontSize: '0.82rem',
+                fontWeight: 700,
+              }}
+            >
+              ⬇ Download PDF Report
+            </a>
+          </div>
+        )}
 
         {/* HITL action card — OCR batch mode OR single-item chat mode */}
         {!isUser && message.payload && pendingAction && (
           isBatchOCR
             ? <BatchReceiptForm payload={message.payload} onConfirm={onConfirm} onDiscard={onDiscard} />
-            : <SingleItemForm   payload={message.payload} onConfirm={onConfirm} onDiscard={onDiscard} onClose={onClose} />
+            : <SingleItemForm payload={message.payload} onConfirm={onConfirm} onDiscard={onDiscard} onClose={onClose} />
         )}
 
-        {/* Open Form action card */}
+        {/* Inline form card — renders fields directly in chat */}
         {!isUser && message.intent === 'open_form' && (
-          <OpenFormCard
+          <InlineFormCard
             form={message.form}
             prefilledData={message.prefilled_data}
-            onOpenForm={onOpenForm}
           />
         )}
 
@@ -711,82 +968,317 @@ export default function ChatMessage({ message, pendingAction, onConfirm, onDisca
   );
 }
 
-function DataTable({ tableData, onDownloadPdf, pdfLoading }) {
-  if (!tableData?.columns || !tableData?.rows) return null;
-  return (
-    <div style={{ marginTop: '12px', overflowX: 'auto' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-        <span style={{ fontWeight: 700, fontSize: '0.82rem', color: 'rgba(255,255,255,0.7)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-          {tableData.title}
-        </span>
-        {onDownloadPdf && (
-          <button
-            onClick={() => onDownloadPdf(tableData)}
-            disabled={pdfLoading}
-            style={{
-              padding: '5px 12px',
-              background: pdfLoading ? '#555' : '#1565c0',
-              color: '#fff',
-              border: 'none',
-              borderRadius: '6px',
-              cursor: pdfLoading ? 'not-allowed' : 'pointer',
-              fontSize: '0.76rem',
-              fontWeight: 600,
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {pdfLoading ? '\u23f3 Generating\u2026' : '\u2b07 Download PDF'}
-          </button>
-        )}
+// ─── formatTableData — clean up columns before rendering ─────────────────────
+// Only hides columns that are internal/technical and never useful to display.
+// Sales-specific columns (Sale Id, Item Id, Tax Rate, Discount Applied, etc.)
+// are intentionally preserved so the full sales report is visible.
+function formatTableData(tableData) {
+  if (!tableData?.columns || !tableData?.rows) return tableData;
+
+  // Columns to hide from the rendered table (UI-only / computed duplicates)
+  const HIDDEN = new Set([
+    'subtotal', 'tax amount', 'grand total', 'pdf filename',
+  ]);
+
+  const keepIdx = tableData.columns
+    .map((col, i) => ({ col: col.toLowerCase(), i }))
+    .filter(({ col }) => !HIDDEN.has(col))
+    .map(({ i }) => i);
+
+  let cols = keepIdx.map((i) => tableData.columns[i]);
+  let rows = tableData.rows.map((r) => keepIdx.map((i) => r[i]));
+
+  // Strip time portion from date columns — show YYYY-MM-DD only
+  rows = rows.map((row) =>
+    row.map((cell, ci) => {
+      if (
+        cols[ci].toLowerCase().includes('date') &&
+        typeof cell === 'string' &&
+        cell.length > 10
+      ) {
+        return cell.replace('T', ' ').slice(0, 10);
+      }
+      return cell;
+    })
+  );
+
+  // Move 'Item Name' to the first column if present
+  const itemIdx = cols.findIndex((c) => c.toLowerCase() === 'item name');
+  if (itemIdx > 0) {
+    cols = [cols[itemIdx], ...cols.filter((_, i) => i !== itemIdx)];
+    rows = rows.map((r) => [r[itemIdx], ...r.filter((_, i) => i !== itemIdx)]);
+  }
+
+  return { ...tableData, columns: cols, rows };
+}
+
+// ─── DataTable — renders structured query results with backend PDF export ─────
+function DataTable({ tableData, fileUrl }) {
+  const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfError, setPdfError] = useState(null);
+  const formatted = formatTableData(tableData);
+  if (!formatted?.columns || !formatted?.rows) return null;
+
+  // Empty-state: database returned 0 rows — show a clean message instead of an empty table
+  if (formatted.rows.length === 0) {
+    return (
+      <div style={{
+        marginTop: '14px',
+        padding: '20px 18px',
+        background: 'rgba(255,255,255,0.03)',
+        border: '1px solid rgba(255,255,255,0.08)',
+        borderRadius: '10px',
+        textAlign: 'center',
+      }}>
+        <div style={{ fontSize: '1.6rem', marginBottom: '8px' }}>📭</div>
+        <div style={{ fontWeight: 600, fontSize: '0.9rem', color: 'rgba(255,255,255,0.7)', marginBottom: '4px' }}>
+          No records found for this query
+        </div>
+        <div style={{ fontSize: '0.78rem', color: 'rgba(255,255,255,0.35)' }}>
+          Try adjusting your search terms or date range.
+        </div>
       </div>
-      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
-        <thead>
-          <tr style={{ background: 'rgba(255,255,255,0.1)' }}>
-            {tableData.columns.map((col, i) => (
-              <th
-                key={i}
-                style={{
-                  padding: '7px 10px',
-                  textAlign: 'left',
-                  fontWeight: 700,
-                  whiteSpace: 'nowrap',
-                  fontSize: '0.75rem',
-                  textTransform: 'uppercase',
-                  letterSpacing: '0.04em',
-                  borderBottom: '2px solid rgba(255,255,255,0.15)',
-                  color: 'rgba(255,255,255,0.9)',
-                }}
-              >
-                {col}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {tableData.rows.map((row, ri) => (
-            <tr key={ri} style={{ background: ri % 2 === 0 ? 'rgba(255,255,255,0.04)' : 'transparent' }}>
-              {row.map((cell, ci) => (
-                <td
-                  key={ci}
+    );
+  }
+
+  // Detect if this is a sales report to apply special styling
+  const isSalesReport = formatted.title?.toLowerCase().includes('sale');
+
+  const handleDownloadPDF = async () => {
+    setPdfLoading(true);
+    setPdfError(null);
+    try {
+      let url = fileUrl;
+      if (!url) {
+        // No pre-generated URL — ask backend to generate now
+        // For PDF generation, pass ALL original columns (unfiltered) so the report
+        // includes every field including Sale Id, Item Id, Tax Rate, Discount Applied
+        const res = await fetch(`${API_BASE}/api/reports/generate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: formatted.title || 'Report',
+            columns: formatted.columns,
+            rows: formatted.rows,
+            summary_lines: formatted.summary_lines || [],
+          }),
+        });
+        const result = await res.json();
+        if (!result.pdf_url) throw new Error('Backend did not return a PDF URL');
+        url = result.pdf_url;
+      }
+      // Stream the file as a blob download
+      const fileRes = await fetch(`${API_BASE}${url}`);
+      if (!fileRes.ok) throw new Error(`PDF fetch failed: ${fileRes.status}`);
+      const blob = await fileRes.blob();
+      const blobUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = (formatted.title || 'report').replace(/[^a-z0-9]/gi, '_').toLowerCase() + '.pdf';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      console.error('[DataTable] PDF download failed:', err);
+      setPdfError('PDF generation failed. Please try again.');
+    } finally {
+      setPdfLoading(false);
+    }
+  };
+
+  return (
+    <div style={{ marginTop: '14px' }}>
+      {/* Table header row: title + small inline download button */}
+      <div style={{
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginBottom: '10px',
+        paddingBottom: '8px',
+        borderBottom: '1px solid rgba(255,255,255,0.08)',
+      }}>
+        <span style={{
+          fontWeight: 700,
+          fontSize: '0.82rem',
+          color: isSalesReport ? '#93c5fd' : 'rgba(255,255,255,0.7)',
+          textTransform: 'uppercase',
+          letterSpacing: '0.06em',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px',
+        }}>
+          {isSalesReport && <span style={{ fontSize: '0.9rem' }}>📊</span>}
+          {formatted.title}
+        </span>
+        <span style={{
+          fontSize: '0.72rem',
+          color: 'rgba(255,255,255,0.35)',
+          fontWeight: 500,
+        }}>
+          {formatted.rows.length} record{formatted.rows.length !== 1 ? 's' : ''}
+        </span>
+      </div>
+
+      {/* Scrollable table */}
+      <div style={{ overflowX: 'auto', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.08)' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem', minWidth: '600px' }}>
+          <thead>
+            <tr style={{
+              background: isSalesReport
+                ? 'linear-gradient(90deg, rgba(30,64,175,0.6), rgba(67,56,202,0.6))'
+                : 'rgba(255,255,255,0.08)',
+            }}>
+              {formatted.columns.map((col, i) => (
+                <th
+                  key={i}
                   style={{
-                    padding: '6px 10px',
-                    borderBottom: '1px solid rgba(255,255,255,0.06)',
-                    color: 'rgba(255,255,255,0.85)',
-                    verticalAlign: 'top',
+                    padding: '9px 12px',
+                    textAlign: 'left',
+                    fontWeight: 700,
+                    whiteSpace: 'nowrap',
+                    fontSize: '0.72rem',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.06em',
+                    borderBottom: isSalesReport ? '2px solid rgba(99,102,241,0.4)' : '2px solid rgba(255,255,255,0.12)',
+                    color: isSalesReport ? '#a5b4fc' : 'rgba(255,255,255,0.85)',
                   }}
                 >
-                  {cell ?? '\u2014'}
-                </td>
+                  {col}
+                </th>
               ))}
             </tr>
+          </thead>
+          <tbody>
+            {formatted.rows.map((row, ri) => (
+              <tr
+                key={ri}
+                style={{
+                  background: ri % 2 === 0 ? 'rgba(255,255,255,0.03)' : 'transparent',
+                  transition: 'background 0.15s',
+                }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = 'rgba(99,102,241,0.08)'; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = ri % 2 === 0 ? 'rgba(255,255,255,0.03)' : 'transparent'; }}
+              >
+                {row.map((cell, ci) => (
+                  <td
+                    key={ci}
+                    style={{
+                      padding: '7px 12px',
+                      borderBottom: '1px solid rgba(255,255,255,0.05)',
+                      color: 'rgba(255,255,255,0.82)',
+                      verticalAlign: 'top',
+                      fontSize: '0.83rem',
+                    }}
+                  >
+                    {cell ?? '—'}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Summary lines */}
+      {formatted.summary_lines?.length > 0 && (
+        <div style={{
+          marginTop: '8px',
+          padding: '8px 12px',
+          background: 'rgba(21,101,192,0.15)',
+          borderRadius: '6px',
+          borderLeft: '3px solid #3b82f6',
+        }}>
+          {formatted.summary_lines.map((line, i) => (
+            <div key={i} style={{ fontSize: '0.8rem', fontWeight: 600, color: 'rgba(255,255,255,0.8)' }}>{line}</div>
           ))}
-        </tbody>
-      </table>
-      {tableData.summary_lines?.length > 0 && (
-        <div style={{ marginTop: '8px', padding: '8px 10px', background: 'rgba(21,101,192,0.2)', borderRadius: '6px', borderLeft: '3px solid #1565c0' }}>
-          {tableData.summary_lines.map((line, i) => (
-            <div key={i} style={{ fontSize: '0.8rem', fontWeight: 600, color: 'rgba(255,255,255,0.85)' }}>{line}</div>
-          ))}
+        </div>
+      )}
+
+      {/* ── Prominent Download PDF button — always visible below the table ── */}
+      <div style={{
+        marginTop: '14px',
+        padding: '14px 18px',
+        background: 'rgba(30,64,175,0.12)',
+        border: '1px solid rgba(99,102,241,0.25)',
+        borderRadius: '10px',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '12px',
+        flexWrap: 'wrap',
+      }}>
+        <div>
+          <div style={{ fontWeight: 700, fontSize: '0.85rem', color: '#e2e8f0', marginBottom: '2px' }}>
+            📄 {isSalesReport ? 'Sales Report PDF' : 'Download Report'}
+          </div>
+          <div style={{ fontSize: '0.75rem', color: 'rgba(255,255,255,0.4)' }}>
+            {isSalesReport
+              ? 'Export this sales data as a formatted PDF with all columns'
+              : 'Export this report as a formatted PDF document'}
+          </div>
+        </div>
+        <button
+          id="download-pdf-btn"
+          onClick={handleDownloadPDF}
+          disabled={pdfLoading}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '10px 22px',
+            background: pdfLoading
+              ? 'rgba(99,102,241,0.3)'
+              : 'linear-gradient(135deg, #3b82f6, #6366f1)',
+            color: '#fff',
+            border: 'none',
+            borderRadius: '8px',
+            cursor: pdfLoading ? 'not-allowed' : 'pointer',
+            fontSize: '0.85rem',
+            fontWeight: 700,
+            whiteSpace: 'nowrap',
+            boxShadow: pdfLoading ? 'none' : '0 4px 14px rgba(99,102,241,0.35)',
+            transition: 'all 0.2s ease',
+            letterSpacing: '0.01em',
+          }}
+          onMouseEnter={(e) => {
+            if (!pdfLoading) {
+              e.currentTarget.style.transform = 'translateY(-1px)';
+              e.currentTarget.style.boxShadow = '0 6px 20px rgba(99,102,241,0.5)';
+            }
+          }}
+          onMouseLeave={(e) => {
+            e.currentTarget.style.transform = 'translateY(0)';
+            e.currentTarget.style.boxShadow = pdfLoading ? 'none' : '0 4px 14px rgba(99,102,241,0.35)';
+          }}
+        >
+          {pdfLoading ? (
+            <>
+              <span style={{ display: 'inline-block', animation: 'spin 1s linear infinite', fontSize: '0.9rem' }}>⏳</span>
+              Generating PDF…
+            </>
+          ) : (
+            <>
+              <span style={{ fontSize: '1rem' }}>⬇</span>
+              Download PDF
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* Error message */}
+      {pdfError && (
+        <div style={{
+          marginTop: '8px',
+          padding: '8px 12px',
+          background: 'rgba(239,68,68,0.12)',
+          border: '1px solid rgba(239,68,68,0.3)',
+          borderRadius: '6px',
+          fontSize: '0.8rem',
+          color: '#fca5a5',
+        }}>
+          ⚠️ {pdfError}
         </div>
       )}
     </div>

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from calendar import monthrange
 from datetime import date, datetime
+from tz_utils import local_now
 
 from sqlmodel import Session, select
 from tabulate import tabulate
@@ -109,8 +110,8 @@ def execute_monthly_payroll(month: int, year: int, db_session: Session) -> dict:
         amount=round(total_payout, 2),
         expense_category="Payroll",
         description=f"Monthly payroll run - {month_label} ({len(rows)} employees)",
-        entry_date=datetime.utcnow(),
-        created_at=datetime.utcnow(),
+        entry_date=local_now(),
+        created_at=local_now(),
     )
     db_session.add(finance_entry)
     db_session.commit()

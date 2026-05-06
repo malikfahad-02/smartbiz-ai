@@ -16,6 +16,7 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime, date
 from datetime import datetime as dt
+from tz_utils import local_now
 from typing import Any
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
@@ -32,7 +33,7 @@ from app import (
     execute_action,
 )
 from hitl_ui import validate_action_payload
-from database_agent import engine, init_db, User, HREmployee, Customer, get_password_hash, verify_password, get_session, save_chat_message, get_recent_chat_history, cleanup_old_chats
+from database_agent import engine, init_db, User, HREmployee, AttendanceLog, Customer, get_password_hash, verify_password, get_session, save_chat_message, get_recent_chat_history, cleanup_old_chats
 from sqlmodel import select, func, col
 from database_execution import lookup_unit_costs
 from db_utils import (
@@ -198,8 +199,8 @@ async def chat(body: ChatRequest):
             special = payload.get("special_action") if isinstance(payload, dict) else None
 
             if special == "run_payroll":
-                month = int(payload.get("month", dt.utcnow().month))
-                year = int(payload.get("year", dt.utcnow().year))
+                month = int(payload.get("month", local_now().month))
+                year = int(payload.get("year", local_now().year))
                 with get_session() as payroll_session:
                     payroll_result = execute_monthly_payroll(
                         month=month,
@@ -209,7 +210,7 @@ async def chat(body: ChatRequest):
                 result = {
                     "intent": "read_db",
                     "response": payroll_result["markdown"],                    "file_url": payroll_result.get("file_url"),                    "table_data": {
-                        "title": f"Monthly Payroll — {dt.utcnow().strftime('%B %Y')}",
+                        "title": f"Monthly Payroll — {local_now().strftime('%B %Y')}",
                         "columns": ["Employee", "Base Salary", "Deduct Days", "Deduction", "Final Payout"],
                         "rows": payroll_result.get("rows", []),
                         "summary_lines": [
@@ -223,8 +224,8 @@ async def chat(body: ChatRequest):
                     },
                 }
             elif special == "generate_pl":
-                month = int(payload.get("month", dt.utcnow().month))
-                year = int(payload.get("year", dt.utcnow().year))
+                month = int(payload.get("month", local_now().month))
+                year = int(payload.get("year", local_now().year))
                 with get_session() as finance_session:
                     pl = generate_profit_and_loss(
                         month=month,
@@ -489,7 +490,7 @@ async def dashboard_stats():
     """Aggregated stats for the React dashboard — all from live DB."""
     from datetime import timedelta
     try:
-        today = datetime.now().date()
+        today = local_now().date()
         month_start = today.replace(day=1)
         week_ago = today - timedelta(days=6)
 
@@ -628,6 +629,123 @@ async def update_employee_by_id(employee_id: int, updates: dict = Body(...)):
         session.commit()
         session.refresh(employee)
         return _ok({"success": True, "updated": employee.dict()})
+
+
+# ============================================================================
+# GET /api/hr/attendance  (Attendance for a date)
+# ============================================================================
+
+class AttendanceMarkRequest(BaseModel):
+    date: str  # YYYY-MM-DD
+    records: list[dict]  # [{employee_id: int, status: str}]
+
+
+@app.get("/api/hr/attendance")
+async def get_attendance(date: str = ""):
+    """Fetch attendance records for a given date with employee names.
+
+    If no date is provided, defaults to today.
+    Returns all employees with their attendance status for that date.
+    """
+    from datetime import date as date_type
+    try:
+        if date and date.strip():
+            target_date = date_type.fromisoformat(date.strip()[:10])
+        else:
+            target_date = local_now().date()
+
+        with get_session() as session:
+            # Get all active employees
+            employees = session.exec(
+                select(HREmployee)
+                .where(HREmployee.is_active == True)
+                .order_by(HREmployee.full_name)
+            ).all()
+
+            # Get attendance logs for this date
+            logs = session.exec(
+                select(AttendanceLog)
+                .where(AttendanceLog.date == target_date)
+            ).all()
+
+            # Build a lookup: employee_id -> status
+            log_map = {log.employee_id: log.status for log in logs}
+
+            result = []
+            for emp in employees:
+                result.append({
+                    "employee_id": emp.employee_id,
+                    "full_name": emp.full_name,
+                    "department": emp.department,
+                    "date": target_date.isoformat(),
+                    "status": log_map.get(emp.employee_id, None),  # None = not marked
+                    "is_marked": emp.employee_id in log_map,
+                })
+
+            return _ok({
+                "date": target_date.isoformat(),
+                "employees": result,
+                "total": len(result),
+                "marked": sum(1 for r in result if r["is_marked"]),
+            })
+
+    except Exception as exc:
+        logger.exception("get_attendance failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/hr/attendance/mark")
+async def mark_attendance(body: AttendanceMarkRequest):
+    """Bulk mark attendance for employees on a given date.
+
+    Upserts: if a record already exists for (employee_id, date), updates it;
+    otherwise inserts a new one.
+    """
+    from datetime import date as date_type
+    try:
+        target_date = date_type.fromisoformat(body.date.strip()[:10])
+
+        with get_session() as session:
+            updated = 0
+            inserted = 0
+
+            for rec in body.records:
+                emp_id = int(rec.get("employee_id", 0))
+                status = str(rec.get("status", "Present")).strip()
+                if emp_id <= 0 or status not in ("Present", "Absent", "Leave"):
+                    continue
+
+                # Check if record exists
+                existing = session.exec(
+                    select(AttendanceLog)
+                    .where(AttendanceLog.employee_id == emp_id)
+                    .where(AttendanceLog.date == target_date)
+                ).first()
+
+                if existing:
+                    existing.status = status
+                    session.add(existing)
+                    updated += 1
+                else:
+                    new_log = AttendanceLog(
+                        employee_id=emp_id,
+                        date=target_date,
+                        status=status,
+                    )
+                    session.add(new_log)
+                    inserted += 1
+
+            session.commit()
+
+        return _ok({
+            "message": f"Attendance saved for {body.date}: {inserted} new, {updated} updated.",
+            "inserted": inserted,
+            "updated": updated,
+        })
+
+    except Exception as exc:
+        logger.exception("mark_attendance failed")
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 # ============================================================================

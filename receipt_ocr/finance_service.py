@@ -4,6 +4,7 @@ from __future__ import annotations
 from calendar import monthrange
 from collections import defaultdict
 from datetime import date, datetime
+from tz_utils import local_now
 
 from sqlmodel import Session, select
 from tabulate import tabulate
@@ -95,7 +96,7 @@ def generate_profit_and_loss(month: int, year: int, db_session: Session) -> dict
         f"### Summary\n{summary_table}\n\n"
         f"---\n"
         f"**Period:** {month_start} -> {month_end}  \n"
-        f"_Report generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}_"
+        f"_Report generated: {local_now().strftime('%Y-%m-%d %H:%M PKT')}_"
     )
     pl_rows = (
         [[cat, "Revenue", f"${amt:,.2f}"] for cat, amt in sorted(revenue_by_cat.items(), key=lambda x: -x[1])]

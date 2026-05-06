@@ -38,22 +38,24 @@ ALLOWED_TABLES: set[str] = {
     "hr_employees",
     "attendance_logs",
     "leave_requests",
+    "customers",
 }
 
 # FK join definitions — only tables that need JOINs are listed with content.
 JOIN_MAP: dict[str, dict[str, Any]] = {
-    "sale_records": {
-        "join_clause": (
-            "LEFT JOIN inventory_items "
-            "ON sale_records.item_id = inventory_items.item_id"
-        ),
-        "extra_columns": ["inventory_items.item_name"],
-    },
+    # sale_records stores item_name and customer_name directly (denormalised),
+    # so no JOIN is needed. Adding a JOIN caused a duplicate `item_name` column
+    # that shadowed the real value with NULL, producing blank table cells.
+    "sale_records": {},
     "inventory_items": {},
     "finance_entries": {},
     "hr_employees": {},
-    "attendance_logs": {},
+    "attendance_logs": {
+        "join_clause": "LEFT JOIN hr_employees ON attendance_logs.employee_id = hr_employees.employee_id",
+        "extra_columns": ["hr_employees.full_name"],
+    },
     "leave_requests": {},
+    "customers": {},
 }
 
 # Which date column each table uses (fully qualified for joined queries).
@@ -63,16 +65,18 @@ DATE_COLUMN_MAP: dict[str, str] = {
     "hr_employees":    "hr_employees.joining_date",
     "attendance_logs": "attendance_logs.date",
     "leave_requests":  "leave_requests.created_at",
+    "customers":       "customers.created_at",
 }
 
 # Primary text column used for generic ILIKE searches.
 SEARCH_COLUMN_MAP: dict[str, str] = {
     "hr_employees":    "hr_employees.full_name",
     "inventory_items": "inventory_items.item_name",
-    "sale_records":    "inventory_items.item_name",   # resolved via JOIN
+    "sale_records":    "sale_records.item_name",   # direct column — no JOIN
     "finance_entries": "finance_entries.description",
-    "attendance_logs": "attendance_logs.status",
+    "attendance_logs": "hr_employees.full_name",
     "leave_requests":  "leave_requests.reason",
+    "customers":       "customers.full_name",
 }
 
 
@@ -206,10 +210,19 @@ def build_where_clause(table: str, search_term: str) -> tuple[str, dict]:
     if term == "current_month" and date_col:
         return f"{date_col} >= date_trunc('month', CURRENT_DATE)", {}
 
+    if term == "last_month" and date_col:
+        return (
+            f"{date_col} >= date_trunc('month', CURRENT_DATE - INTERVAL '1 month') "
+            f"AND {date_col} < date_trunc('month', CURRENT_DATE)"
+        ), {}
+
     if term == "today" and date_col:
         return f"{date_col}::date = CURRENT_DATE", {}
 
     # Generic text search on the primary searchable column.
+    # Special case: attendance status terms search the status column directly.
+    if table == "attendance_logs" and search_term.strip().capitalize() in ("Present", "Absent", "Leave"):
+        return "LOWER(attendance_logs.status) = LOWER(:term)", {"term": search_term.strip()}
     search_col = SEARCH_COLUMN_MAP.get(table)
     if search_col:
         return f"LOWER(CAST({search_col} AS TEXT)) LIKE LOWER(:term)", {
@@ -266,8 +279,25 @@ def execute_read_db(engine: Engine, target_table: str, search_term: str) -> dict
         md = _tabulate(rows_list, headers=col_names, tablefmt="github")
         display_cols = [c.replace("_", " ").title() for c in col_names]
         str_rows = [[str(cell) if cell is not None else "—" for cell in row] for row in rows_list]
+
+        # Build a human-friendly title for the report
+        term_lower = (search_term or "").strip().lower()
+        if target_table == "sale_records":
+            if term_lower == "current_month":
+                month_label = date.today().strftime("%B %Y")
+                report_title = f"Sales Report — {month_label}"
+            elif term_lower == "today":
+                today_label = date.today().strftime("%B %d, %Y")
+                report_title = f"Sales Report — {today_label}"
+            elif term_lower and term_lower != "all":
+                report_title = f"Sales Report — {search_term}"
+            else:
+                report_title = "Sales Report — All Records"
+        else:
+            report_title = f"{target_table.replace('_', ' ').title()} — Query Results"
+
         table_data = {
-            "title": f"{target_table.replace('_', ' ').title()} — Query Results",
+            "title": report_title,
             "columns": display_cols,
             "rows": str_rows,
             "summary_lines": [f"Total Records: {len(rows)}"],
@@ -283,7 +313,7 @@ def execute_read_db(engine: Engine, target_table: str, search_term: str) -> dict
             file_url = f"/api/reports/{pdf_filename}" if pdf_filename else None
         except Exception:
             file_url = None
-        return {"response": f"**{len(rows)} record(s)** from `{target_table}`:\n\n{md}", "table_data": table_data, "file_url": file_url}
+        return {"response": f"**{len(rows)} record(s)** found.", "table_data": table_data, "file_url": file_url}
 
     except Exception as exc:
         logger.exception("execute_read_db failed for %s", target_table)

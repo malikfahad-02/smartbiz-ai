@@ -311,8 +311,13 @@ _SKIP_WORDS = {
 # ---------------------------------------------------------------------------
 # Spatial fallback helpers (used when model produces no PRODUCT_NAME labels)
 # ---------------------------------------------------------------------------
-# Matches a standalone price token like "$45.00", "45.00", "38,00"
-_PRICE_PATTERN = re.compile(r"^\$?\d{1,6}(?:[.,]\d{1,2})?$")
+# Matches a standalone price token like "$45.00", "45.00", "38,00", "16,000", "1.500.000"
+_PRICE_PATTERN = re.compile(
+    r"^\$?"
+    r"(?:\d{1,3}(?:[,.]\d{3})+(?:[.,]\d{1,2})?"  # thousands: 16,000 / 1.500.000 / 16,000.50
+    r"|\d{1,6}(?:[.,]\d{1,2})?)"                   # simple: 16.50 / 16000 / 16,50
+    r"$"
+)
 
 # Row-level words that indicate the row is NOT a product line
 _SKIP_ROW_WORDS: frozenset = frozenset({
@@ -973,7 +978,12 @@ def build_receipt_json(
     if not store_name:
         store_name = _extract_store_or_date(words, labels, "STORE_NAME")
     if not date:
-        date = _extract_store_or_date(words, labels, "DATE")
+        model_date = _extract_store_or_date(words, labels, "DATE")
+        # Only accept model-predicted date if it actually matches a known date pattern.
+        # Without this guard the model mis-labels words like TOTAL/CASH as DATE and
+        # those nonsense strings end up polluting the receipt JSON.
+        if model_date and any(pat.search(model_date) for pat in _DATE_PATTERNS):
+            date = model_date
 
     grand_total = round(sum(float(item.get("item_total", 0.0)) for item in line_items), 2)
 
