@@ -975,9 +975,14 @@ export default function ChatMessage({ message, pendingAction, onConfirm, onDisca
 function formatTableData(tableData) {
   if (!tableData?.columns || !tableData?.rows) return tableData;
 
+  // Guard: if the backend returned a flat 1D array instead of 2D, wrap it.
+  const safeRows = Array.isArray(tableData.rows[0])
+    ? tableData.rows
+    : tableData.rows.length > 0 ? [tableData.rows] : [];
+
   // Columns to hide from the rendered table (UI-only / computed duplicates)
   const HIDDEN = new Set([
-    'subtotal', 'tax amount', 'grand total', 'pdf filename',
+    'subtotal', 'tax amount', 'grand total', 'pdf filename', 'hashed password',
   ]);
 
   const keepIdx = tableData.columns
@@ -986,7 +991,7 @@ function formatTableData(tableData) {
     .map(({ i }) => i);
 
   let cols = keepIdx.map((i) => tableData.columns[i]);
-  let rows = tableData.rows.map((r) => keepIdx.map((i) => r[i]));
+  let rows = safeRows.map((r) => keepIdx.map((i) => r[i]));
 
   // Strip time portion from date columns — show YYYY-MM-DD only
   rows = rows.map((row) =>
@@ -1009,6 +1014,25 @@ function formatTableData(tableData) {
     rows = rows.map((r) => [r[itemIdx], ...r.filter((_, i) => i !== itemIdx)]);
   }
 
+  // Null/empty → "Uncategorized"; floating-point numbers → 2 decimal places
+  rows = rows.map((row) =>
+    row.map((cell) => {
+      // Null, undefined, empty string, or bare dash → Uncategorized
+      if (cell === null || cell === undefined || cell === '' || cell === '—') {
+        return 'Uncategorized';
+      }
+      // JS number with a fractional part
+      if (typeof cell === 'number' && !Number.isInteger(cell)) {
+        return String(parseFloat(cell.toFixed(2)));
+      }
+      // Numeric string that contains a decimal point (e.g. "523223.38999999996")
+      if (typeof cell === 'string' && /^-?\d+\.\d+$/.test(cell.trim())) {
+        return String(parseFloat(parseFloat(cell).toFixed(2)));
+      }
+      return cell;
+    })
+  );
+
   return { ...tableData, columns: cols, rows };
 }
 
@@ -1019,27 +1043,7 @@ function DataTable({ tableData, fileUrl }) {
   const formatted = formatTableData(tableData);
   if (!formatted?.columns || !formatted?.rows) return null;
 
-  // Empty-state: database returned 0 rows — show a clean message instead of an empty table
-  if (formatted.rows.length === 0) {
-    return (
-      <div style={{
-        marginTop: '14px',
-        padding: '20px 18px',
-        background: 'rgba(255,255,255,0.03)',
-        border: '1px solid rgba(255,255,255,0.08)',
-        borderRadius: '10px',
-        textAlign: 'center',
-      }}>
-        <div style={{ fontSize: '1.6rem', marginBottom: '8px' }}>📭</div>
-        <div style={{ fontWeight: 600, fontSize: '0.9rem', color: 'rgba(255,255,255,0.7)', marginBottom: '4px' }}>
-          No records found for this query
-        </div>
-        <div style={{ fontSize: '0.78rem', color: 'rgba(255,255,255,0.35)' }}>
-          Try adjusting your search terms or date range.
-        </div>
-      </div>
-    );
-  }
+  const isEmpty = formatted.rows.length === 0;
 
   // Detect if this is a sales report to apply special styling
   const isSalesReport = formatted.title?.toLowerCase().includes('sale');
@@ -1090,6 +1094,26 @@ function DataTable({ tableData, fileUrl }) {
 
   return (
     <div style={{ marginTop: '14px' }}>
+      {/* Empty-state: database returned 0 rows */}
+      {isEmpty ? (
+        <div style={{
+          padding: '20px 18px',
+          background: 'rgba(255,255,255,0.03)',
+          border: '1px solid rgba(255,255,255,0.08)',
+          borderRadius: '10px',
+          textAlign: 'center',
+          marginBottom: '10px',
+        }}>
+          <div style={{ fontSize: '1.6rem', marginBottom: '8px' }}>📭</div>
+          <div style={{ fontWeight: 600, fontSize: '0.9rem', color: 'rgba(255,255,255,0.7)', marginBottom: '4px' }}>
+            No records found for this query
+          </div>
+          <div style={{ fontSize: '0.78rem', color: 'rgba(255,255,255,0.35)' }}>
+            Try adjusting your search terms or date range.
+          </div>
+        </div>
+      ) : (
+        <>
       {/* Table header row: title + small inline download button */}
       <div style={{
         display: 'flex',
@@ -1194,6 +1218,8 @@ function DataTable({ tableData, fileUrl }) {
             <div key={i} style={{ fontSize: '0.8rem', fontWeight: 600, color: 'rgba(255,255,255,0.8)' }}>{line}</div>
           ))}
         </div>
+      )}
+        </>
       )}
 
       {/* ── Prominent Download PDF button — always visible below the table ── */}

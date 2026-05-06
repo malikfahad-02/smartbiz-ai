@@ -166,7 +166,10 @@ export async function getLowStockAlerts() {
  */
 export async function getAttendance(dateStr = '') {
   const params = dateStr ? `?date=${dateStr}` : '';
-  return request(`/api/hr/attendance${params}`);
+  return request(`/api/hr/attendance${params}`, {
+    // Force a fresh fetch every time — never serve a browser-cached employee list
+    cache: 'no-store',
+  });
 }
 
 /**

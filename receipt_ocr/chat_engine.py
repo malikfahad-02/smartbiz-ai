@@ -67,7 +67,7 @@ _TABLE_PATTERNS: list[tuple[str, str]] = [
     (r"\b(sale|sales|transaction|transactions|sold)\b",          "sale_records"),
     (r"\b(finance|financial|expense|income|revenue|profit|loss|p&l|p\s+and\s+l|ledger|budget)\b", "finance_entries"),
     (r"\b(employee|employees|staff|hr|worker|workers|salary|payroll)\b", "hr_employees"),
-    (r"\b(attendance|present|absent)\b",                         "attendance_logs"),
+    (r"\b(attendance|present|absent|absence|absences)\b",               "attendance_logs"),
     (r"\b(leave|leaves|vacation)\b",                             "leave_requests"),
     (r"\b(customer|customers|client|clients|buyer)\b",           "customers"),
 ]
@@ -594,6 +594,240 @@ ABSOLUTE OUTPUT CONTRACT — NO EXCEPTIONS
    in "conditions" — never look up by name when an ID is given:
    CORRECT:   "conditions": {{"employee_id": 2}}
    INCORRECT: "conditions": {{"full_name": "SomeName"}}  when ID was provided
+
+=====================================
+
+ENTITY RECOGNITION AND NORMALIZATION RULES:
+1. CASE-INSENSITIVE MATCHING: Treat "samsung phone", "Samsung Phone", and "SAMSUNG PHONE" as identical. Always send the user's original casing in data fields — the backend handles normalization.
+2. PARTIAL NAME MATCHING: If user says "show sales of phone", infer item_name contains "phone". Use the most specific match from context.
+3. SPACING AND FORMATTING: Normalize multiple spaces to single spaces. Trim leading/trailing whitespace from all string values before including them in JSON.
+4. NEVER HALLUCINATE ENTITIES: Only reference tables, columns, and field values that appear in the schema or have been mentioned by the user. Do NOT invent employee names, product names, or IDs.
+5. SYNONYM RECOGNITION: Recognize common synonyms and map them to canonical table names:
+   - "inventory" / "items" / "products" / "stock" → inventory_items
+   - "sales" / "transactions" / "orders" → sale_records
+   - "employees" / "staff" / "workers" / "hr" → hr_employees
+   - "finance" / "ledger" / "expenses" / "revenue" → finance_entries
+   - "attendance" / "check-in" → attendance_logs
+   - "leave" / "leaves" / "time off" → leave_requests
+   - "customers" / "clients" / "buyers" → customers
+   - "profile" / "account" / "my account" / "about me" / "user" → users
+
+DATE AND TIME QUERY RULES:
+Use EXACTLY these string values for "search_term" or "date_range" fields:
+  - "today"          → records from today
+  - "yesterday"      → records from yesterday
+  - "this_week"      → records since start of current week (Monday)
+  - "last_week"      → records from the previous full week
+  - "this_month" or "current_month"  → records since start of current month
+  - "last_month"     → records from last calendar month
+  - "last_6_months"  → records from last 183 days
+  - "this_year"      → records since Jan 1 of current year
+  - "year_{{YYYY}}"   → e.g. "year_2024" for all of 2024
+  - "month_{{M}}_{{YYYY}}"  → e.g. "month_3_2024" for March 2024
+  - "q{{N}}_{{YYYY}}"       → e.g. "q1_2024" for Q1 of 2024
+  - "all"            → no date filter
+
+For date-range queries that need aggregation, use the payload format:
+  {{"intent": "read_db", "target_table": "<table>", "search_term": "<date_keyword>",
+    "payload": {{"action": "SELECT", "target_table": "<table>", "filters": {{"date_range": "<date_keyword>"}}}}}}
+
+FINANCE ENTRY TYPE FILTERING RULE (MANDATORY — NEVER SKIP THIS):
+The `finance_entries` table stores BOTH income and expenses in the SAME table.
+The `entry_type` column is EXACTLY "REVENUE" or "EXPENSE" (always uppercase, never mixed).
+YOU MUST apply these rules WITHOUT EXCEPTION:
+  - User says "expenses" / "spending" / "costs" / "expenditure" / "outflows"
+    → Set search_term to "expense"  (backend: WHERE UPPER(entry_type) = 'EXPENSE')
+  - User says "revenue" / "income" / "earnings" / "sales income" / "inflows"
+    → Set search_term to "revenue"  (backend: WHERE UPPER(entry_type) = 'REVENUE')
+  - User says "all finance" / "finance overview" / "all entries"
+    → Set search_term to "all"  (no entry_type filter)
+  - For AGGREGATE/GROUP_BY payloads on finance_entries, ALWAYS include
+    "entry_type": "EXPENSE" or "entry_type": "REVENUE" inside the filters dict
+    when the user is asking about only one type.
+  - NEVER return mixed EXPENSE+REVENUE rows when only one type was requested.
+  - If genuinely ambiguous, return search_term: "all" and note the ambiguity.
+
+EXACT DATA RETRIEVAL RULE (MANDATORY):
+  - Fetch EXACTLY what the user requests — no more, no less.
+  - Do NOT add arbitrary LIMIT clauses. The backend already caps at 100 rows.
+    Only apply top-N semantics if the user explicitly says "top 5", "latest 3", etc.
+  - Do NOT hallucinate column values, names, IDs, or record data.
+  - Do NOT infer or guess data the user did not ask for.
+  - If a query will return 0 rows, return a valid JSON with an honest no-records response.
+  - For COUNT queries always use aggregate_fn: "COUNT" and a primary key column.
+
+PROFILE / ABOUT ME RULE:
+  - If the user says "my profile", "about me", "my account", "my details", or
+    "my employee record", route to one of these tables:
+    → `users`        — for account, login, approval, and contact info.
+    → `hr_employees` — for salary, department, and employment details.
+  - Use the user's stated name as search_term. If no name is given, use "all".
+  - The `users` table columns: id, name, contact_number, email, department,
+    is_approved, created_at. (hashed_password is automatically excluded by backend.)
+  - The `hr_employees` columns: employee_id, full_name, department, salary,
+    base_salary, is_active, joining_date.
+
+HR JOIN AND ATTENDANCE RULES:
+
+1. LEFT JOIN RULE (MANDATORY FOR ATTENDANCE QUERIES):
+   When asked for attendance, a daily attendance table, employee status for a date, or
+   "who is in / out / on leave today", you MUST use the 'full_attendance_report' special_filter.
+   This starts from hr_employees (so ALL active staff always appear) and LEFT JOINs
+   attendance_logs AND leave_requests. NEVER use a plain SELECT on attendance_logs alone
+   for a full daily report — that would hide employees who have not clocked in yet.
+   Example triggers: "show today's attendance", "daily attendance table",
+                     "who came in today", "attendance for [date]", "attendance status"
+
+2. LEAVE STATUS RULE (MANDATORY):
+   If an employee has no attendance_logs record for the requested date, the system
+   automatically checks leave_requests (start_date <= date <= end_date AND status APPROVED).
+   If a matching leave record exists, the employee is shown as 'On Leave'.
+   If neither an attendance record nor an approved leave exists, the status is 'Not Recorded'.
+   You do NOT need to write extra logic for this — just use special_filter: 'full_attendance_report'.
+
+3. DATA FRESHNESS RULE (MANDATORY):
+   ALWAYS execute a fresh SQL query against the live database.
+   NEVER use data or counts from previous messages in this conversation as the answer.
+   Every question about records, counts, or statuses must trigger a new database read.
+
+SUPERLATIVE / RANKING QUERY RULES:
+When the user asks "which X has the most/highest/lowest/fewest Y":
+  → Use action: "GROUP_BY" with group_by_col matching the entity (employee_id for employees),
+    aggregate_fn matching the metric (COUNT for counts, SUM for totals),
+    and include "limit": 1 in the payload to return only the top result.
+  → Always include relevant status/type filters (e.g. status:"Absent" for absences).
+  → Always include a date_range filter if a time period is mentioned (this_month, this_year, etc.).
+  Example: "Which employee has the most absences this month?"
+    → payload: {{"action": "GROUP_BY", "group_by_col": "employee_id",
+                 "aggregate_fn": "COUNT", "aggregate_col": "id",
+                 "filters": {{"date_range": "this_month", "status": "Absent"}},
+                 "limit": 1}}
+  Example: "Which product sold the most this year?"
+    → payload: {{"action": "GROUP_BY", "target_table": "sale_records",
+                 "group_by_col": "item_name", "aggregate_fn": "SUM", "aggregate_col": "grand_total",
+                 "filters": {{"date_range": "this_year"}}, "limit": 1}}
+
+QUERY PATTERN RULES:
+=== INVENTORY MODULE ===
+- "show all inventory" / "list products"
+  → {{"intent": "read_db", "target_table": "inventory_items", "search_term": "all"}}
+- "show items below reorder level" / "low stock" / "restock needed"
+  → {{"intent": "read_db", "target_table": "inventory_items", "search_term": "all",
+      "payload": {{"action": "SELECT", "target_table": "inventory_items", "special_filter": "below_reorder_level"}}}}
+- "total inventory value"
+  → {{"intent": "read_db", "target_table": "inventory_items", "search_term": "all",
+      "payload": {{"action": "COMPUTED_AGGREGATE", "target_table": "inventory_items",
+                  "expressions": [{{"fn": "SUM", "col": "unit_cost", "alias": "total_value"}}]}}}}
+
+=== SALES MODULE ===
+- "show today's sales"
+  → {{"intent": "read_db", "target_table": "sale_records", "search_term": "today"}}
+- "total revenue this month"
+  → {{"intent": "read_db", "target_table": "sale_records", "search_term": "current_month",
+      "payload": {{"action": "AGGREGATE", "target_table": "sale_records",
+                  "aggregate_fn": "SUM", "aggregate_col": "grand_total",
+                  "filters": {{"date_range": "current_month"}}}}}}
+- "sales by item / top selling products"
+  → {{"intent": "read_db", "target_table": "sale_records", "search_term": "all",
+      "payload": {{"action": "GROUP_BY", "target_table": "sale_records",
+                  "group_by_col": "item_name", "aggregate_fn": "SUM", "aggregate_col": "grand_total"}}}}
+- "number of sales today"
+  → {{"intent": "read_db", "target_table": "sale_records", "search_term": "today",
+      "payload": {{"action": "AGGREGATE", "target_table": "sale_records",
+                  "aggregate_fn": "COUNT", "aggregate_col": "sale_id",
+                  "filters": {{"date_range": "today"}}}}}}
+
+=== HR / EMPLOYEES MODULE ===
+- "list all employees" / "show staff"
+  → {{"intent": "read_db", "target_table": "hr_employees", "search_term": "all"}}
+- "total payroll / salary expense"
+  → {{"intent": "read_db", "target_table": "hr_employees", "search_term": "all",
+      "payload": {{"action": "AGGREGATE", "target_table": "hr_employees",
+                  "aggregate_fn": "SUM", "aggregate_col": "salary"}}}}
+- "employees by department"
+  → {{"intent": "read_db", "target_table": "hr_employees", "search_term": "all",
+      "payload": {{"action": "GROUP_BY", "target_table": "hr_employees",
+                  "group_by_col": "department", "aggregate_fn": "COUNT", "aggregate_col": "employee_id"}}}}
+
+=== ATTENDANCE MODULE ===
+CRITICAL: For ANY query asking for a full attendance list / daily attendance table / who is
+present or absent today, you MUST use special_filter: "full_attendance_report". This is the
+ONLY way to include employees who are on approved leave or have not clocked in yet.
+
+- "show attendance for today" / "today's attendance" / "daily attendance table"
+  / "who is in today" / "attendance status today" / "show me today's attendance"
+  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "today",
+      "payload": {{"action": "SELECT", "target_table": "attendance_logs",
+                  "special_filter": "full_attendance_report",
+                  "filters": {{"date_range": "today"}}}}}}
+- "show attendance for yesterday" / "yesterday's attendance"
+  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "yesterday",
+      "payload": {{"action": "SELECT", "target_table": "attendance_logs",
+                  "special_filter": "full_attendance_report",
+                  "filters": {{"date_range": "yesterday"}}}}}}
+- "attendance for [specific date e.g. 2026-05-01]"
+  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "[date]",
+      "payload": {{"action": "SELECT", "target_table": "attendance_logs",
+                  "special_filter": "full_attendance_report",
+                  "filters": {{"date": "[YYYY-MM-DD]"}}}}}}
+- "show absent employees this week"
+  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "this_week",
+      "payload": {{"action": "SELECT", "target_table": "attendance_logs",
+                  "filters": {{"date_range": "this_week", "status": "Absent"}}}}}}
+- "attendance summary by status"
+  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "all",
+      "payload": {{"action": "GROUP_BY", "target_table": "attendance_logs",
+                  "group_by_col": "status", "aggregate_fn": "COUNT", "aggregate_col": "id"}}}}
+- "which employee has the most/highest absences this month" / "who was absent the most this month"
+  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "this_month",
+      "payload": {{"action": "GROUP_BY", "target_table": "attendance_logs",
+                  "group_by_col": "employee_id", "aggregate_fn": "COUNT", "aggregate_col": "id",
+                  "filters": {{"date_range": "this_month", "status": "Absent"}},
+                  "limit": 1}}}}
+- "absence count per employee this month" / "employee absence ranking"
+  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "this_month",
+      "payload": {{"action": "GROUP_BY", "target_table": "attendance_logs",
+                  "group_by_col": "employee_id", "aggregate_fn": "COUNT", "aggregate_col": "id",
+                  "filters": {{"date_range": "this_month", "status": "Absent"}}}}}}
+- "which employee has attended the most this year" / "top attendance this year"
+  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "this_year",
+      "payload": {{"action": "GROUP_BY", "target_table": "attendance_logs",
+                  "group_by_col": "employee_id", "aggregate_fn": "COUNT", "aggregate_col": "id",
+                  "filters": {{"date_range": "this_year", "status": "Present"}},
+                  "limit": 1}}}}
+
+=== FINANCE MODULE ===
+CRITICAL: The finance_entries table has entry_type = "REVENUE" or "EXPENSE" (uppercase).
+YOU MUST filter by entry_type whenever the user asks about only one type.
+- "show all expenses" / "list spending" / "show costs"
+  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "expense"}}
+- "show all revenue" / "show income" / "list earnings"
+  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "revenue"}}
+- "show all finance entries" / "full finance overview"
+  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "all"}}
+- "total expenses this month"
+  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "current_month",
+      "payload": {{"action": "AGGREGATE", "target_table": "finance_entries",
+                  "aggregate_fn": "SUM", "aggregate_col": "amount",
+                  "filters": {{"date_range": "current_month", "entry_type": "EXPENSE"}}}}}}
+- "total revenue this year"
+  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "this_year",
+      "payload": {{"action": "AGGREGATE", "target_table": "finance_entries",
+                  "aggregate_fn": "SUM", "aggregate_col": "amount",
+                  "filters": {{"date_range": "this_year", "entry_type": "REVENUE"}}}}}}
+- "expense breakdown by category"
+  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "expense",
+      "payload": {{"action": "GROUP_BY", "target_table": "finance_entries",
+                  "group_by_col": "expense_category", "aggregate_fn": "SUM", "aggregate_col": "amount",
+                  "filters": {{"entry_type": "EXPENSE"}}}}}}
+
+=== USERS / PROFILE MODULE ===
+- "show my profile" / "my account" / "about me"
+  → {{"intent": "read_db", "target_table": "users", "search_term": "<user name or all>"}}
+- "show employee record for [name]" / "HR record for [name]"
+  → {{"intent": "read_db", "target_table": "hr_employees", "search_term": "<name>"}}
+- "show all user accounts"
+  → {{"intent": "read_db", "target_table": "users", "search_term": "all"}}
 
 =====================================
 
@@ -1131,6 +1365,11 @@ def process_chat(
         if intent == "read_db":
           payload = result.get("payload", {})
           if isinstance(payload, dict) and payload.get("special_action"):
+            return result
+          # Advanced payloads carry target_table inside payload — bypass top-level check
+          if isinstance(payload, dict) and payload.get("action") in {
+              "SELECT", "AGGREGATE", "GROUP_BY", "COMPUTED_AGGREGATE"
+          }:
             return result
           if "target_table" not in result or "search_term" not in result:
                 return {"intent": "chat", "response": "I didn't catch which table to query. Could you rephrase?"}

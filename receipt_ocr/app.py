@@ -35,6 +35,7 @@ from chat_engine import process_chat
 from database_execution import (
     execute_orm_action as _db_execute_orm_action,
     execute_single_action,
+    execute_advanced_query,
     preview_sale,
     preview_inventory_upsert,
     enrich_inventory_payload,
@@ -253,6 +254,19 @@ def handle_chat(user_input: str, history: list[dict], db_session=None) -> dict:
                 "response": "",
                 "payload": payload,
                 "target_table": None,
+            }
+        # Advanced payloads: AGGREGATE / GROUP_BY / COMPUTED_AGGREGATE / filtered SELECT
+        if isinstance(payload, dict) and payload.get("action") in {
+            "SELECT", "AGGREGATE", "GROUP_BY", "COMPUTED_AGGREGATE"
+        }:
+            adv_result = execute_advanced_query(payload, db_session)
+            return {
+                "intent":       "read_db",
+                "response":     adv_result.get("response", "Query executed."),
+                "table_data":   adv_result.get("table_data"),
+                "file_url":     None,
+                "payload":      None,
+                "target_table": payload.get("target_table"),
             }
         table = result.get("target_table", "")
         term = result.get("search_term", "all")
