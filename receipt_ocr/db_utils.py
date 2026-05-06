@@ -13,7 +13,9 @@ before interpolation — they are NEVER taken from user input verbatim.
 
 from __future__ import annotations
 
+import calendar
 import logging
+import re
 from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
@@ -39,6 +41,37 @@ ALLOWED_TABLES: set[str] = {
     "attendance_logs",
     "leave_requests",
     "customers",
+    "users",
+}
+
+# Columns that must never appear in read query output (security)
+_EXCLUDED_COLS: dict[str, set] = {
+    "users": {"hashed_password"},
+}
+
+# Alias → canonical table name normalization for read queries
+_TABLE_ALIASES_READ: dict[str, str] = {
+    "inventory":    "inventory_items",
+    "items":        "inventory_items",
+    "products":     "inventory_items",
+    "stock":        "inventory_items",
+    "sales":        "sale_records",
+    "transactions": "sale_records",
+    "orders":       "sale_records",
+    "employees":    "hr_employees",
+    "staff":        "hr_employees",
+    "hr":           "hr_employees",
+    "finance":      "finance_entries",
+    "ledger":       "finance_entries",
+    "expenses":     "finance_entries",
+    "attendance":   "attendance_logs",
+    "leaves":       "leave_requests",
+    "leave":        "leave_requests",
+    "clients":      "customers",
+    "profile":      "users",
+    "user":         "users",
+    "account":      "users",
+    "accounts":     "users",
 }
 
 # FK join definitions — only tables that need JOINs are listed with content.
@@ -56,6 +89,7 @@ JOIN_MAP: dict[str, dict[str, Any]] = {
     },
     "leave_requests": {},
     "customers": {},
+    "users": {},
 }
 
 # Which date column each table uses (fully qualified for joined queries).
@@ -66,6 +100,7 @@ DATE_COLUMN_MAP: dict[str, str] = {
     "attendance_logs": "attendance_logs.date",
     "leave_requests":  "leave_requests.created_at",
     "customers":       "customers.created_at",
+    "users":           "users.created_at",
 }
 
 # Primary text column used for generic ILIKE searches.
@@ -77,6 +112,7 @@ SEARCH_COLUMN_MAP: dict[str, str] = {
     "attendance_logs": "hr_employees.full_name",
     "leave_requests":  "leave_requests.reason",
     "customers":       "customers.full_name",
+    "users":           "users.name",
 }
 
 
@@ -219,6 +255,62 @@ def build_where_clause(table: str, search_term: str) -> tuple[str, dict]:
     if term == "today" and date_col:
         return f"{date_col}::date = CURRENT_DATE", {}
 
+    if term == "yesterday" and date_col:
+        return f"{date_col}::date = CURRENT_DATE - 1", {}
+
+    if term == "this_week" and date_col:
+        return f"{date_col}::date >= date_trunc('week', CURRENT_DATE)", {}
+
+    if term == "last_week" and date_col:
+        return (
+            f"{date_col} >= date_trunc('week', CURRENT_DATE - INTERVAL '7 days') "
+            f"AND {date_col} < date_trunc('week', CURRENT_DATE)"
+        ), {}
+
+    if term == "this_month" and date_col:
+        return f"{date_col} >= date_trunc('month', CURRENT_DATE)", {}
+
+    if term == "last_6_months" and date_col:
+        return f"{date_col} >= CURRENT_DATE - INTERVAL '183 days'", {}
+
+    if term == "this_year" and date_col:
+        return f"{date_col} >= date_trunc('year', CURRENT_DATE)", {}
+
+    # year_YYYY pattern  e.g. "year_2024"
+    _m = re.match(r'^year_(\d{4})$', term)
+    if _m and date_col:
+        yr = int(_m.group(1))
+        return (
+            f"{date_col} >= :yr_start AND {date_col} < :yr_end"
+        ), {"yr_start": f"{yr}-01-01", "yr_end": f"{yr + 1}-01-01"}
+
+    # month_M_YYYY pattern  e.g. "month_3_2024" or "month_03_2024"
+    _m = re.match(r'^month_(\d{1,2})_(\d{4})$', term)
+    if _m and date_col:
+        mo, yr = int(_m.group(1)), int(_m.group(2))
+        _, last_day = calendar.monthrange(yr, mo)
+        return (
+            f"{date_col} >= :mo_start AND {date_col} <= :mo_end"
+        ), {"mo_start": f"{yr}-{mo:02d}-01", "mo_end": f"{yr}-{mo:02d}-{last_day:02d}"}
+
+    # q{N}_{YYYY} pattern  e.g. "q1_2024"
+    _m = re.match(r'^q([1-4])_(\d{4})$', term)
+    if _m and date_col:
+        qtr, yr = int(_m.group(1)), int(_m.group(2))
+        start_month = (qtr - 1) * 3 + 1
+        end_month = start_month + 2
+        _, last_day = calendar.monthrange(yr, end_month)
+        return (
+            f"{date_col} >= :q_start AND {date_col} <= :q_end"
+        ), {"q_start": f"{yr}-{start_month:02d}-01", "q_end": f"{yr}-{end_month:02d}-{last_day:02d}"}
+
+    # Finance entry_type shortcuts — exact match prevents EXPENSE/REVENUE cross-contamination
+    if table == "finance_entries":
+        if term in ("expense", "expenses", "spending", "cost", "costs", "expenditure"):
+            return "UPPER(finance_entries.entry_type) = 'EXPENSE'", {}
+        if term in ("revenue", "revenues", "income", "incomes", "earnings"):
+            return "UPPER(finance_entries.entry_type) = 'REVENUE'", {}
+
     # Generic text search on the primary searchable column.
     # Special case: attendance status terms search the status column directly.
     if table == "attendance_logs" and search_term.strip().capitalize() in ("Present", "Absent", "Leave"):
@@ -244,6 +336,11 @@ def execute_read_db(engine: Engine, target_table: str, search_term: str) -> dict
     Never raises — all exceptions are caught and returned in the dict.
     """
     if target_table not in ALLOWED_TABLES:
+        # Normalize / alias resolution for read path
+        _norm = target_table.strip().lower().replace(" ", "_").replace("-", "_")
+        target_table = _norm if _norm in ALLOWED_TABLES else _TABLE_ALIASES_READ.get(_norm, target_table)
+
+    if target_table not in ALLOWED_TABLES:
         return {
             "response": f"Unknown table: `{target_table}`. Allowed: {', '.join(sorted(ALLOWED_TABLES))}",
             "table_data": None,
@@ -254,7 +351,9 @@ def execute_read_db(engine: Engine, target_table: str, search_term: str) -> dict
         if not actual_cols:
             return {"response": f"No columns found for table `{target_table}`.", "table_data": None}
 
-        select_parts = [f"{target_table}.{col}" for col in actual_cols]
+        # Exclude sensitive columns (e.g. hashed_password on users table)
+        _excluded = _EXCLUDED_COLS.get(target_table, set())
+        select_parts = [f"{target_table}.{col}" for col in actual_cols if col not in _excluded]
         join_info = JOIN_MAP.get(target_table, {})
         extra_cols = join_info.get("extra_columns", [])
         select_parts.extend(extra_cols)
@@ -273,7 +372,18 @@ def execute_read_db(engine: Engine, target_table: str, search_term: str) -> dict
 
         if not rows:
             label = search_term or "all"
-            return {"response": f"No records found in `{target_table}` for '{label}'.", "table_data": None}
+            display_cols_empty = [c.replace("_", " ").title() for c in col_names]
+            report_title_empty = f"{target_table.replace('_', ' ').title()} — Query Results"
+            return {
+                "response": f"No records found in `{target_table}` for '{label}'.",
+                "table_data": {
+                    "title": report_title_empty,
+                    "columns": display_cols_empty,
+                    "rows": [],
+                    "summary_lines": ["No records found."],
+                },
+                "file_url": None,
+            }
 
         rows_list = [list(row) for row in rows]
         md = _tabulate(rows_list, headers=col_names, tablefmt="github")

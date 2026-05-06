@@ -642,52 +642,65 @@ class AttendanceMarkRequest(BaseModel):
 
 @app.get("/api/hr/attendance")
 async def get_attendance(date: str = ""):
-    """Fetch attendance records for a given date with employee names.
+    """Fetch attendance for a given date.
 
-    If no date is provided, defaults to today.
-    Returns all employees with their attendance status for that date.
+    Starts from hr_employees so ALL active employees always appear — even those
+    who have not clocked in yet or are on approved leave.
+    Employees on approved leave show status 'On Leave'; unrecorded employees
+    show status None (not marked).
     """
     from datetime import date as date_type
+    from sqlalchemy import text as sa_text
     try:
         if date and date.strip():
             target_date = date_type.fromisoformat(date.strip()[:10])
         else:
             target_date = local_now().date()
 
-        with get_session() as session:
-            # Get all active employees
-            employees = session.exec(
-                select(HREmployee)
-                .where(HREmployee.is_active == True)
-                .order_by(HREmployee.full_name)
-            ).all()
+        sql = sa_text("""
+            SELECT
+                e.employee_id,
+                e.full_name,
+                e.department,
+                CAST(:target_date AS DATE)                         AS date,
+                COALESCE(
+                    a.status,
+                    CASE WHEN lr.id IS NOT NULL THEN 'On Leave' ELSE NULL END
+                )                                                  AS status,
+                (a.id IS NOT NULL OR lr.id IS NOT NULL)            AS is_marked
+            FROM hr_employees e
+            LEFT JOIN attendance_logs a
+                   ON e.employee_id = a.employee_id
+                  AND a.date = CAST(:target_date AS DATE)
+            LEFT JOIN leave_requests lr
+                   ON e.employee_id = lr.employee_id
+                  AND CAST(:target_date AS DATE) BETWEEN lr.start_date AND lr.end_date
+                  AND UPPER(lr.status) = 'APPROVED'
+            WHERE e.is_active = TRUE
+            ORDER BY e.full_name
+        """)
 
-            # Get attendance logs for this date
-            logs = session.exec(
-                select(AttendanceLog)
-                .where(AttendanceLog.date == target_date)
-            ).all()
+        with engine.connect() as conn:
+            rows = conn.execute(sql, {"target_date": target_date.isoformat()}).fetchall()
 
-            # Build a lookup: employee_id -> status
-            log_map = {log.employee_id: log.status for log in logs}
+        result = [
+            {
+                "employee_id": r[0],
+                "full_name":   r[1],
+                "department":  r[2],
+                "date":        r[3].isoformat() if hasattr(r[3], "isoformat") else str(r[3]),
+                "status":      r[4],
+                "is_marked":   bool(r[5]),
+            }
+            for r in rows
+        ]
 
-            result = []
-            for emp in employees:
-                result.append({
-                    "employee_id": emp.employee_id,
-                    "full_name": emp.full_name,
-                    "department": emp.department,
-                    "date": target_date.isoformat(),
-                    "status": log_map.get(emp.employee_id, None),  # None = not marked
-                    "is_marked": emp.employee_id in log_map,
-                })
-
-            return _ok({
-                "date": target_date.isoformat(),
-                "employees": result,
-                "total": len(result),
-                "marked": sum(1 for r in result if r["is_marked"]),
-            })
+        return _ok({
+            "date":      target_date.isoformat(),
+            "employees": result,
+            "total":     len(result),
+            "marked":    sum(1 for r in result if r["is_marked"]),
+        })
 
     except Exception as exc:
         logger.exception("get_attendance failed")

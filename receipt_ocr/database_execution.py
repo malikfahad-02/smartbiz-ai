@@ -687,9 +687,46 @@ def execute_single_action(action_dict: dict) -> dict:
     target_table = action_dict.get("target_table", "")
     data = action_dict.get("data", {})
 
-    model_cls = _TABLE_MAP.get(target_table)
+    # ── Fix 1C: Table name normalization — case + spacing + alias resolution ──
+    _normalized = target_table.strip().lower().replace(" ", "_").replace("-", "_")
+    _TABLE_ALIASES = {
+        "inventory":     "inventory_items",
+        "items":         "inventory_items",
+        "products":      "inventory_items",
+        "stock":         "inventory_items",
+        "sales":         "sale_records",
+        "transactions":  "sale_records",
+        "orders":        "sale_records",
+        "employees":     "hr_employees",
+        "staff":         "hr_employees",
+        "hr":            "hr_employees",
+        "finance":       "finance_entries",
+        "ledger":        "finance_entries",
+        "expenses":      "finance_entries",
+        "attendance":    "attendance_logs",
+        "leaves":        "leave_requests",
+        "leave":         "leave_requests",
+        "clients":       "customers",
+    }
+    model_cls = (
+        _TABLE_MAP.get(_normalized)
+        or _TABLE_MAP.get(target_table)
+        or _TABLE_MAP.get(_TABLE_ALIASES.get(_normalized, ""))
+    )
+    # Normalize target_table to the canonical name for downstream code
+    if model_cls is not None and _normalized not in _TABLE_MAP:
+        target_table = str(_TABLE_ALIASES.get(_normalized) or _normalized)
+    elif _normalized in _TABLE_MAP:
+        target_table = _normalized
+
     if model_cls is None:
-        return {"ok": False, "message": f"Unknown table '{target_table}'."}
+        return {
+            "ok": False,
+            "message": (
+                f"Table '{action_dict.get('target_table', '')}' not recognized. "
+                f"Available: {sorted(_TABLE_MAP.keys())}"
+            ),
+        }
 
     data = _sanitize_data(data)
     try:
@@ -878,9 +915,9 @@ def execute_single_action(action_dict: dict) -> dict:
                     except (ValueError, TypeError) as exc:
                         return {"ok": False, "message": f"Date error: {exc}. Use YYYY-MM-DD format."}
 
-                    # Cascade: mark employee inactive
-                    employee.is_active = False
-                    session.add(employee)
+                    # Do NOT set is_active = False here — is_active means "still employed",
+                    # not "currently at work". Leave status is tracked via leave_requests.
+                    # Setting it False would hide the employee from attendance management.
 
                     # Insert leave record
                     leave_rec = LeaveRequest(
@@ -1199,3 +1236,443 @@ def preview_inventory_upsert(item_name: str) -> dict:
             return {"exists": False, "current_quantity": None, "sku": None}
     except Exception:
         return {"exists": False, "current_quantity": None, "sku": None}
+
+
+# ---------------------------------------------------------------------------
+# Advanced query executor — AGGREGATE / GROUP_BY / COMPUTED_AGGREGATE
+# ---------------------------------------------------------------------------
+
+def execute_advanced_query(payload: dict, db_session) -> dict:
+    """Handle AGGREGATE, GROUP_BY, COMPUTED_AGGREGATE, and filtered SELECT payloads.
+
+    Expected payload keys:
+        action          : "AGGREGATE" | "GROUP_BY" | "COMPUTED_AGGREGATE" | "SELECT"
+        target_table    : canonical table name (str)
+        aggregate_fn    : "SUM" | "COUNT" | "AVG" | "MAX" | "MIN" (for AGGREGATE)
+        aggregate_col   : column to aggregate
+        group_by_col    : column to group by (GROUP_BY)
+        filters         : dict of {col: value} or {"date_range": "<keyword>"}
+        special_filter  : e.g. "below_reorder_level"
+    Returns {"response": str, "table_data": dict | None}
+    """
+    from sqlalchemy import func as sa_func, text as sa_text
+    import calendar as _cal
+    import re as _re
+
+    action = (payload.get("action") or "SELECT").upper()
+    raw_table = payload.get("target_table", "")
+
+    # ── Table resolution (reuse same alias map) ──────────────────────────────
+    _aliases = {
+        "inventory": "inventory_items", "items": "inventory_items",
+        "products": "inventory_items", "stock": "inventory_items",
+        "sales": "sale_records", "transactions": "sale_records",
+        "orders": "sale_records", "employees": "hr_employees",
+        "staff": "hr_employees", "hr": "hr_employees",
+        "finance": "finance_entries", "ledger": "finance_entries",
+        "expenses": "finance_entries", "attendance": "attendance_logs",
+        "leaves": "leave_requests", "leave": "leave_requests",
+        "clients": "customers", "profile": "users",
+        "user": "users", "account": "users", "accounts": "users",
+    }
+    _VALID = {
+        "inventory_items", "sale_records", "finance_entries",
+        "hr_employees", "attendance_logs", "leave_requests", "customers", "users",
+    }
+    norm_table = raw_table.strip().lower().replace(" ", "_").replace("-", "_")
+    target_table = norm_table if norm_table in _VALID else _aliases.get(norm_table, norm_table)
+    if target_table not in _VALID:
+        return {"response": f"Unknown table '{raw_table}'.", "table_data": None}
+
+    filters: dict = payload.get("filters") or {}
+    special_filter: str = (payload.get("special_filter") or "").strip().lower()
+
+    # ── Build date-range WHERE fragment ──────────────────────────────────────
+    _DATE_COL_MAP = {
+        "sale_records":    "sale_date",
+        "finance_entries": "entry_date",
+        "hr_employees":    "joining_date",
+        "attendance_logs": "date",
+        "leave_requests":  "created_at",
+        "customers":       "created_at",
+        "users":           "created_at",
+    }
+    date_col = _DATE_COL_MAP.get(target_table)
+    date_clauses: list[str] = []
+    date_params: dict = {}
+
+    date_range = (filters.get("date_range") or "").strip().lower()
+    if date_range and date_col:
+        if date_range == "today":
+            date_clauses.append(f"{date_col}::date = CURRENT_DATE")
+        elif date_range == "yesterday":
+            date_clauses.append(f"{date_col}::date = CURRENT_DATE - 1")
+        elif date_range == "this_week":
+            date_clauses.append(f"{date_col}::date >= date_trunc('week', CURRENT_DATE)")
+        elif date_range == "last_week":
+            date_clauses.append(
+                f"{date_col} >= date_trunc('week', CURRENT_DATE - INTERVAL '7 days') "
+                f"AND {date_col} < date_trunc('week', CURRENT_DATE)"
+            )
+        elif date_range in ("this_month", "current_month"):
+            date_clauses.append(f"{date_col} >= date_trunc('month', CURRENT_DATE)")
+        elif date_range == "last_month":
+            date_clauses.append(
+                f"{date_col} >= date_trunc('month', CURRENT_DATE - INTERVAL '1 month') "
+                f"AND {date_col} < date_trunc('month', CURRENT_DATE)"
+            )
+        elif date_range == "last_6_months":
+            date_clauses.append(f"{date_col} >= CURRENT_DATE - INTERVAL '183 days'")
+        elif date_range == "this_year":
+            date_clauses.append(f"{date_col} >= date_trunc('year', CURRENT_DATE)")
+        else:
+            _m = _re.match(r'^year_(\d{4})$', date_range)
+            if _m:
+                yr = int(_m.group(1))
+                date_clauses.append(f"{date_col} >= :yr_start AND {date_col} < :yr_end")
+                date_params.update(yr_start=f"{yr}-01-01", yr_end=f"{yr + 1}-01-01")
+            _m = _re.match(r'^month_(\d{1,2})_(\d{4})$', date_range)
+            if _m:
+                mo, yr = int(_m.group(1)), int(_m.group(2))
+                _, last_day = _cal.monthrange(yr, mo)
+                date_clauses.append(f"{date_col} >= :mo_start AND {date_col} <= :mo_end")
+                date_params.update(
+                    mo_start=f"{yr}-{mo:02d}-01",
+                    mo_end=f"{yr}-{mo:02d}-{last_day:02d}",
+                )
+            _m = _re.match(r'^q([1-4])_(\d{4})$', date_range)
+            if _m:
+                qtr, yr = int(_m.group(1)), int(_m.group(2))
+                sm = (qtr - 1) * 3 + 1
+                em = sm + 2
+                _, last_day = _cal.monthrange(yr, em)
+                date_clauses.append(f"{date_col} >= :q_start AND {date_col} <= :q_end")
+                date_params.update(
+                    q_start=f"{yr}-{sm:02d}-01",
+                    q_end=f"{yr}-{em:02d}-{last_day:02d}",
+                )
+
+    # ── Column-level filters (applied to ALL action types, not just SELECT) ──
+    # entry_type uses UPPER() exact match to prevent EXPENSE/REVENUE leakage.
+    # All other string columns use case-insensitive LIKE.
+    _EXACT_MATCH_COLS = {"entry_type", "status"}
+    col_filter_parts: list[str] = []
+    col_filter_params: dict = {}
+    for _col, _val in filters.items():
+        if _col == "date_range":
+            continue
+        if not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', _col):
+            continue
+        if _col in _EXACT_MATCH_COLS:
+            col_filter_parts.append(f"UPPER({target_table}.{_col}) = UPPER(:fv_{_col})")
+        else:
+            col_filter_parts.append(
+                f"LOWER(CAST({target_table}.{_col} AS TEXT)) LIKE LOWER(:fv_{_col})"
+            )
+        col_filter_params[f"fv_{_col}"] = str(_val)
+
+    _all_params = {**date_params, **col_filter_params}
+
+    # Use the module-level `engine` imported from database_agent at the top of this file.
+    # Do NOT create a local variable named `engine` — it would shadow the module-level import
+    # and any failure in Session.get_bind() (removed in SQLAlchemy 2.0) would cause silent None errors.
+
+    try:
+        # ── SPECIAL FILTER: full_attendance_report ───────────────────────────
+        # Starts from hr_employees so ALL active staff always appear, then
+        # LEFT JOINs attendance_logs (for Present/Absent) AND leave_requests
+        # (to detect approved leave when no attendance record exists).
+        if special_filter == "full_attendance_report":
+            _target_date_raw = filters.get("date") or ""
+            _date_range_val = (filters.get("date_range") or "today").lower()
+            # Resolve the SQL date expression and a human label
+            if _target_date_raw and _re.match(r'^\d{4}-\d{2}-\d{2}$', _target_date_raw):
+                _date_sql = ":full_att_date"
+                _date_params_full: dict = {"full_att_date": _target_date_raw}
+                _date_label = _target_date_raw
+            elif _date_range_val == "yesterday":
+                _date_sql = "(CURRENT_DATE - 1)"
+                _date_params_full = {}
+                _date_label = "yesterday"
+            else:
+                _date_sql = "CURRENT_DATE"
+                _date_params_full = {}
+                _date_label = "today"
+            sql = sa_text(
+                f"""
+                SELECT
+                    e.full_name                                              AS employee_name,
+                    COALESCE(
+                        a.status,
+                        CASE WHEN lr.id IS NOT NULL THEN 'On Leave'
+                             ELSE 'Not Recorded' END
+                    )                                                        AS status,
+                    COALESCE(CAST(a.date AS TEXT), CAST({_date_sql} AS TEXT)) AS date
+                FROM hr_employees e
+                LEFT JOIN attendance_logs a
+                    ON e.employee_id = a.employee_id
+                    AND a.date = {_date_sql}
+                LEFT JOIN leave_requests lr
+                    ON e.employee_id = lr.employee_id
+                    AND {_date_sql} BETWEEN lr.start_date AND lr.end_date
+                    AND UPPER(lr.status) = 'APPROVED'
+                WHERE e.is_active = TRUE
+                ORDER BY e.full_name
+                """
+            )
+            with engine.connect() as conn:
+                res = conn.execute(sql, _date_params_full)
+                col_names = list(res.keys())
+                rows = res.fetchall()
+            if not rows:
+                return {
+                    "response": "No active employees found in the system.",
+                    "table_data": {
+                        "title": f"Attendance Report — {_date_label.title()}",
+                        "columns": [c.replace("_", " ").title() for c in col_names],
+                        "rows": [],
+                        "summary_lines": ["No active employees."],
+                    },
+                }
+            str_rows = [[str(c) if c is not None else "—" for c in r] for r in rows]
+            present     = sum(1 for r in str_rows if r[1] == "Present")
+            absent      = sum(1 for r in str_rows if r[1] == "Absent")
+            on_leave    = sum(1 for r in str_rows if r[1] == "On Leave")
+            not_rec     = sum(1 for r in str_rows if r[1] == "Not Recorded")
+            summary_parts: list[str] = []
+            if present:  summary_parts.append(f"{present} Present")
+            if absent:   summary_parts.append(f"{absent} Absent")
+            if on_leave: summary_parts.append(f"{on_leave} On Leave")
+            if not_rec:  summary_parts.append(f"{not_rec} Not Recorded")
+            summary_str = " | ".join(summary_parts) if summary_parts else "No data"
+            return {
+                "response": f"**Attendance — {_date_label}**: {summary_str}",
+                "table_data": {
+                    "title": f"Attendance Report — {_date_label.title()}",
+                    "columns": [c.replace("_", " ").title() for c in col_names],
+                    "rows": str_rows,
+                    "summary_lines": [summary_str, f"Total Active Employees: {len(rows)}"],
+                },
+            }
+
+        # ── SPECIAL FILTER: below_reorder_level ──────────────────────────────
+        if special_filter == "below_reorder_level":
+            where_parts = ["quantity <= reorder_level"] + date_clauses
+            where_sql = " AND ".join(where_parts) if where_parts else "1=1"
+            sql = sa_text(
+                f"SELECT item_name, quantity, reorder_level, unit_cost "
+                f"FROM inventory_items WHERE {where_sql} ORDER BY quantity ASC"
+            )
+            with engine.connect() as conn:
+                res = conn.execute(sql, date_params)
+                col_names = list(res.keys())
+                rows = res.fetchall()
+            if not rows:
+                return {
+                    "response": "All inventory items are above their reorder levels.",
+                    "table_data": {
+                        "title": "Low Stock Items",
+                        "columns": [c.replace("_", " ").title() for c in col_names],
+                        "rows": [],
+                        "summary_lines": ["No items below reorder level."],
+                    },
+                }
+            str_rows = [[str(c) if c is not None else "—" for c in r] for r in rows]
+            return {
+                "response": f"**{len(rows)} item(s)** are below or at their reorder level.",
+                "table_data": {
+                    "title": "Low Stock Items",
+                    "columns": [c.replace("_", " ").title() for c in col_names],
+                    "rows": str_rows,
+                    "summary_lines": [f"{len(rows)} item(s) need restocking."],
+                },
+            }
+
+        # ── AGGREGATE ────────────────────────────────────────────────────────
+        if action == "AGGREGATE":
+            agg_fn = (payload.get("aggregate_fn") or "COUNT").upper()
+            agg_col = payload.get("aggregate_col") or "*"
+            _VALID_FNS = {"SUM", "COUNT", "AVG", "MAX", "MIN"}
+            if agg_fn not in _VALID_FNS:
+                return {"response": f"Unsupported aggregate function '{agg_fn}'.", "table_data": None}
+            # Validate agg_col is alphanumeric/underscore only
+            if agg_col != "*" and not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', agg_col):
+                return {"response": f"Invalid column name '{agg_col}'.", "table_data": None}
+            col_expr = f"{target_table}.{agg_col}" if agg_col != "*" else f"*"
+            where_parts = (date_clauses + col_filter_parts) or ["1=1"]
+            where_sql = " AND ".join(where_parts)
+            sql = sa_text(
+                f"SELECT {agg_fn}({col_expr}) AS result "
+                f"FROM {target_table} WHERE {where_sql}"
+            )
+            with engine.connect() as conn:
+                res = conn.execute(sql, _all_params)
+                row = res.fetchone()
+            value = row[0] if row else None
+            # Round floats to 2 decimal places for display
+            if isinstance(value, float):
+                value = round(value, 2)
+            label = f"{agg_fn}({agg_col})"
+            pretty = f"**{label}** for `{target_table}`: **{value}**"
+            return {
+                "response": pretty,
+                "table_data": {
+                    "title": f"{target_table.replace('_', ' ').title()} — {label}",
+                    "columns": ["Metric", "Value"],
+                    "rows": [[label, str(value) if value is not None else "—"]],
+                    "summary_lines": [],
+                },
+            }
+
+        # ── GROUP_BY ─────────────────────────────────────────────────────────
+        if action == "GROUP_BY":
+            group_col = payload.get("group_by_col") or ""
+            agg_fn = (payload.get("aggregate_fn") or "COUNT").upper()
+            agg_col = payload.get("aggregate_col") or "*"
+            if not group_col or not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', group_col):
+                return {"response": "GROUP_BY requires a valid 'group_by_col'.", "table_data": None}
+            if agg_col != "*" and not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', agg_col):
+                return {"response": f"Invalid aggregate column '{agg_col}'.", "table_data": None}
+            _VALID_FNS = {"SUM", "COUNT", "AVG", "MAX", "MIN"}
+            if agg_fn not in _VALID_FNS:
+                return {"response": f"Unsupported aggregate function '{agg_fn}'.", "table_data": None}
+            col_expr = f"{target_table}.{agg_col}" if agg_col != "*" else "*"
+            where_parts = (date_clauses + col_filter_parts) or ["1=1"]
+            where_sql = " AND ".join(where_parts)
+            # Support optional limit (e.g. limit:1 for "which X has the most Y")
+            _limit = int(payload.get("limit") or 100)
+            if _limit < 1 or _limit > 1000:
+                _limit = 100
+            # FK-to-name resolution: when grouping by an FK like employee_id,
+            # automatically JOIN the referenced table and group by the human-readable name.
+            _FK_JOIN_MAP = {
+                ("attendance_logs",  "employee_id"): (
+                    "LEFT JOIN hr_employees ON attendance_logs.employee_id = hr_employees.employee_id",
+                    "hr_employees.full_name", "Employee Name",
+                ),
+                ("leave_requests", "employee_id"): (
+                    "LEFT JOIN hr_employees ON leave_requests.employee_id = hr_employees.employee_id",
+                    "hr_employees.full_name", "Employee Name",
+                ),
+            }
+            _fk_key = (target_table, group_col)
+            if _fk_key in _FK_JOIN_MAP:
+                _join_sql, _group_display_col, _group_col_label = _FK_JOIN_MAP[_fk_key]
+                sql = sa_text(
+                    f"SELECT {_group_display_col}, {agg_fn}({col_expr}) AS agg_value "
+                    f"FROM {target_table} {_join_sql} WHERE {where_sql} "
+                    f"GROUP BY {_group_display_col} ORDER BY agg_value DESC LIMIT {_limit}"
+                )
+            else:
+                _group_col_label = group_col.replace("_", " ").title()
+                sql = sa_text(
+                    f"SELECT {target_table}.{group_col}, {agg_fn}({col_expr}) AS agg_value "
+                    f"FROM {target_table} WHERE {where_sql} "
+                    f"GROUP BY {target_table}.{group_col} ORDER BY agg_value DESC LIMIT {_limit}"
+                )
+            with engine.connect() as conn:
+                res = conn.execute(sql, _all_params)
+                col_names = list(res.keys())
+                rows = res.fetchall()
+            if not rows:
+                return {
+                    "response": f"No data found for GROUP BY `{group_col}` on `{target_table}`.",
+                    "table_data": {
+                        "title": f"{target_table.replace('_', ' ').title()} — By {_group_col_label}",
+                        "columns": [c.replace("_", " ").title() for c in col_names],
+                        "rows": [],
+                        "summary_lines": ["No records found."],
+                    },
+                }
+            str_rows = [[str(c) if c is not None else "—" for c in r] for r in rows]
+            result_label = "top result" if _limit == 1 else f"{len(rows)} group(s)"
+            return {
+                "response": f"**{result_label}** returned.",
+                "table_data": {
+                    "title": f"{target_table.replace('_', ' ').title()} — By {_group_col_label}",
+                    "columns": [c.replace("_", " ").title() for c in col_names],
+                    "rows": str_rows,
+                    "summary_lines": [f"{result_label} returned."],
+                },
+            }
+
+        # ── COMPUTED_AGGREGATE ────────────────────────────────────────────────
+        if action == "COMPUTED_AGGREGATE":
+            # E.g. total revenue = SUM(total_amount), net profit = SUM(revenue) - SUM(cost)
+            expressions: list[dict] = payload.get("expressions") or []
+            if not expressions:
+                # Fallback: try single agg_fn + agg_col
+                agg_fn = (payload.get("aggregate_fn") or "SUM").upper()
+                agg_col = payload.get("aggregate_col") or "total_amount"
+                expressions = [{"fn": agg_fn, "col": agg_col, "alias": f"{agg_fn.lower()}_{agg_col}"}]
+            select_parts_agg = []
+            for expr in expressions:
+                fn = (expr.get("fn") or "SUM").upper()
+                col = expr.get("col") or "total_amount"
+                alias = expr.get("alias") or f"{fn.lower()}_{col}"
+                if fn not in {"SUM", "COUNT", "AVG", "MAX", "MIN"}:
+                    continue
+                if not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', col):
+                    continue
+                if not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', alias):
+                    alias = f"result_{len(select_parts_agg)}"
+                select_parts_agg.append(f"{fn}({target_table}.{col}) AS {alias}")
+            if not select_parts_agg:
+                return {"response": "No valid aggregate expressions provided.", "table_data": None}
+            where_parts = (date_clauses + col_filter_parts) or ["1=1"]
+            where_sql = " AND ".join(where_parts)
+            sql = sa_text(
+                f"SELECT {', '.join(select_parts_agg)} FROM {target_table} WHERE {where_sql}"
+            )
+            with engine.connect() as conn:
+                res = conn.execute(sql, _all_params)
+                col_names = list(res.keys())
+                row = res.fetchone()
+            values = [str(v) if v is not None else "—" for v in (row or [])]
+            return {
+                "response": "  |  ".join(
+                    f"**{c.replace('_', ' ').title()}**: {v}"
+                    for c, v in zip(col_names, values)
+                ),
+                "table_data": {
+                    "title": f"{target_table.replace('_', ' ').title()} — Summary",
+                    "columns": [c.replace("_", " ").title() for c in col_names],
+                    "rows": [values],
+                    "summary_lines": [],
+                },
+            }
+
+        # ── SELECT with filters (fallback) — col_filter_parts already built above ──
+        all_where = (date_clauses + col_filter_parts) or ["1=1"]
+        where_sql = " AND ".join(all_where)
+        sql = sa_text(
+            f"SELECT * FROM {target_table} WHERE {where_sql} ORDER BY 1 DESC LIMIT 100"
+        )
+        with engine.connect() as conn:
+            res = conn.execute(sql, _all_params)
+            col_names = list(res.keys())
+            rows = res.fetchall()
+        if not rows:
+            return {
+                "response": f"No records found in `{target_table}` for the given filters.",
+                "table_data": {
+                    "title": f"{target_table.replace('_', ' ').title()} — Query Results",
+                    "columns": [c.replace("_", " ").title() for c in col_names],
+                    "rows": [],
+                    "summary_lines": ["No records found."],
+                },
+            }
+        str_rows = [[str(c) if c is not None else "—" for c in r] for r in rows]
+        return {
+            "response": f"**{len(rows)} record(s)** found.",
+            "table_data": {
+                "title": f"{target_table.replace('_', ' ').title()} — Query Results",
+                "columns": [c.replace("_", " ").title() for c in col_names],
+                "rows": str_rows,
+                "summary_lines": [f"Total Records: {len(rows)}"],
+            },
+        }
+
+    except Exception as exc:
+        logger.error("execute_advanced_query failed: %s", exc, exc_info=True)
+        return {"response": f"Advanced query failed: {type(exc).__name__}: {exc}", "table_data": None}
