@@ -19,13 +19,14 @@ import logging
 import os
 import re
 from datetime import datetime
+from tz_utils import local_now
 
 from typing import cast, Any
 
 # Load .env file into os.environ (no-op if python-dotenv not installed)
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 except ImportError:
     pass
 
@@ -46,6 +47,488 @@ _MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
 # JSON extraction — greedy regex to capture the outermost { ... } block.
 # ---------------------------------------------------------------------------
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
+
+# ─── Python-side read heuristics ─────────────────────────────────────────────
+# Applied as a fallback when the LLM produces a disambiguation chat response
+# for a query that clearly looks like a read request.
+
+_READ_RE = re.compile(
+    r"\b(show|list|display|how many|what are|what is|find|check|look up|"
+    r"give me|fetch|get|see|view|tell me|all|every|summarize|want|need|data)\b",
+    re.IGNORECASE,
+)
+_MODIFY_RE = re.compile(
+    r"\b(add|insert|delete|remove|update|change|edit|create|record|"
+    r"sell|sold|buy|purchase|mark|put|move|rename|drop|truncate)\b",
+    re.IGNORECASE,
+)
+_TABLE_PATTERNS: list[tuple[str, str]] = [
+    (r"\b(inventory|stock|item|items|product|products|batch)\b", "inventory_items"),
+    (r"\b(sale|sales|transaction|transactions|sold)\b",          "sale_records"),
+    (r"\b(finance|financial|expense|income|revenue|profit|loss|p&l|p\s+and\s+l|ledger|budget)\b", "finance_entries"),
+    (r"\b(employee|employees|staff|hr|worker|workers|salary|payroll)\b", "hr_employees"),
+    (r"\b(attendance|present|absent)\b",                         "attendance_logs"),
+    (r"\b(leave|leaves|vacation)\b",                             "leave_requests"),
+    (r"\b(customer|customers|client|clients|buyer)\b",           "customers"),
+]
+
+# Special action keywords
+_PAYROLL_RE = re.compile(r"\b(run\s+payroll|process\s+payroll|pay\s+employees?|calculate\s+salaries?)\b", re.IGNORECASE)
+_PL_RE = re.compile(r"\b(p\s*&\s*l|profit\s+and\s+loss|profit\s*loss|financial\s+report|p\s+and\s+l)\b", re.IGNORECASE)
+
+
+def _heuristic_read_route(user_input: str) -> dict | None:
+    """Return a read_db intent if the message is clearly a read query.
+
+    Returns None when the message contains modify keywords (defer to LLM),
+    or when no table can be detected.
+    """
+    ui = user_input.strip()
+    ui_lower = ui.lower()
+
+    # ── Special action: Payroll ───────────────────────────────────────────
+    if _PAYROLL_RE.search(ui):
+        now = local_now()
+        return {
+            "intent": "read_db",
+            "payload": {"special_action": "run_payroll", "month": now.month, "year": now.year},
+        }
+
+    # ── Special action: P&L / profit and loss ─────────────────────────────
+    if _PL_RE.search(ui):
+        now = local_now()
+        # Detect month context
+        month, year = now.month, now.year
+        if "last month" in ui_lower or "previous month" in ui_lower:
+            month = now.month - 1 if now.month > 1 else 12
+            year = now.year if now.month > 1 else now.year - 1
+        return {
+            "intent": "read_db",
+            "payload": {"special_action": "generate_pl", "month": month, "year": year},
+        }
+
+    if _MODIFY_RE.search(ui):
+        return None  # Modify intent -- defer to modify heuristic
+    if not _READ_RE.search(ui):
+        return None  # No read signal either
+
+    for pattern, table in _TABLE_PATTERNS:
+        if re.search(pattern, ui, re.IGNORECASE):
+            if "today" in ui_lower:
+                term = "today"
+            elif "this month" in ui_lower or "current month" in ui_lower:
+                term = "current_month"
+            elif "last month" in ui_lower or "previous month" in ui_lower:
+                term = "last_month"
+            else:
+                term = "all"
+            return {"intent": "read_db", "target_table": table, "search_term": term}
+    return None
+
+
+# ─── Schema protection heuristic ─────────────────────────────────────────────
+# Catches dangerous schema-level operations even when the LLM API is down.
+
+_SCHEMA_DANGER_RE = re.compile(
+    r"\b(drop|truncate|destroy|wipe|erase|nuke|clear all|reset)\b",
+    re.IGNORECASE,
+)
+_SCHEMA_TARGET_RE = re.compile(
+    r"\b(table|tables|database|db|schema|all data|everything|whole|entire)\b",
+    re.IGNORECASE,
+)
+# Also catch "delete the <table_name> table" / "delete the whole database" patterns
+_DELETE_SCHEMA_RE = re.compile(
+    r"\bdelete\s+(?:the\s+)?(?:whole|entire|full)?\s*(?:database|db|table|tables|schema|all)",
+    re.IGNORECASE,
+)
+
+_BLOCKED_RESPONSE = (
+    " **This operation is not allowed.**\n\n"
+    "I cannot drop, truncate, or delete entire tables or the database. "
+    "This restriction is in place to protect your data.\n\n"
+    "**Here's what I *can* do for you:**\n\n"
+    " **View Data**\n"
+    "• \"Show me today's sales\"\n"
+    "• \"Show me all inventory\"\n"
+    "• \"List all employees\"\n\n"
+    " **Add Records**\n"
+    "• \"Add 10 units of milk\"\n"
+    "• \"Add employee Sara Ahmed\"\n\n"
+    " **Update Records**\n"
+    "• \"Update Fahad's salary to 20000\"\n"
+    "• \"Change unit cost of milk to 25\"\n\n"
+    " **Delete Individual Records**\n"
+    "• \"Delete milk from inventory\"\n"
+    "• \"Remove employee Fahad\"\n\n"
+    " **Generate Reports**\n"
+    "• \"Run payroll\"\n"
+    "• \"Show me the P&L report\"\n"
+    "• \"Export this as PDF\""
+)
+
+
+def _heuristic_schema_protection(user_input: str) -> dict | None:
+    """Block dangerous schema-level operations and return a helpful message.
+
+    Returns a chat intent with a blocking response if the query is destructive,
+    or None if the query is safe.
+    """
+    ui = user_input.strip()
+
+    # Pattern 1: explicit danger verbs + schema targets
+    if _SCHEMA_DANGER_RE.search(ui) and _SCHEMA_TARGET_RE.search(ui):
+        return {"intent": "chat", "response": _BLOCKED_RESPONSE}
+
+    # Pattern 2: "delete the whole database" / "delete the table"
+    if _DELETE_SCHEMA_RE.search(ui):
+        return {"intent": "chat", "response": _BLOCKED_RESPONSE}
+
+    return None
+
+
+# ─── Modify heuristic — routes add/delete/sell when the LLM is down ──────────
+
+# Table name → (form_name, primary_name_field)
+_TABLE_FORM_MAP = {
+    "inventory_items": ("add_inventory", "item_name"),
+    "sale_records":    ("add_sale",      "item_name"),
+    "finance_entries": ("add_finance",   "description"),
+    "hr_employees":    ("add_employee",  "full_name"),
+    "attendance_logs": ("mark_attendance", "employee_name"),
+    "leave_requests":  ("add_leave",     "employee_name"),
+    "customers":       ("add_customer",  "full_name"),
+}
+
+_QTY_ITEM_RE = re.compile(
+    r"\b(?:add|insert|sold|sell|buy|purchase)\s+(\d+)\s+(?:units?\s+(?:of\s+)?)?(.+?)(?:\s+(?:to|from|in|into)\s+|\s*$)",
+    re.IGNORECASE,
+)
+
+# Reverse pattern: "5 milk items are sold", "3 espresso beans sold"
+_REVERSE_SOLD_RE = re.compile(
+    r"(\d+)\s+(.+?)\s+(?:items?\s+)?(?:are\s+|were\s+|got\s+)?(?:sold|sell)\b",
+    re.IGNORECASE,
+)
+
+_ADD_NAME_RE = re.compile(
+    r"\b(?:add|insert|create)\s+(?:a\s+)?(?:new\s+)?(.+?)(?:\s+(?:to|in|into|from)\s+|\s*$)",
+    re.IGNORECASE,
+)
+
+_DELETE_NAME_RE = re.compile(
+    r"\b(?:delete|remove)\s+(?:the\s+)?(.+?)(?:\s+(?:from|in)\s+|\s*$)",
+    re.IGNORECASE,
+)
+
+
+def _detect_table(user_input: str) -> str | None:
+    """Detect target table from user input using _TABLE_PATTERNS."""
+    for pattern, table in _TABLE_PATTERNS:
+        if re.search(pattern, user_input, re.IGNORECASE):
+            return table
+    return None
+
+
+def _guess_table_from_keywords(text: str) -> str | None:
+    """Broader keyword matching for table detection."""
+    text = text.lower()
+    for kw, tbl in [
+        (r"\b(customer|client|buyer)\b", "customers"),
+        (r"\b(employee|staff|worker|hire|salary|payroll)\b", "hr_employees"),
+        (r"\b(inventory|stock|item|product|phone|laptop|milk|batch)\b", "inventory_items"),
+        (r"\b(sale|sell|sold|transaction)\b", "sale_records"),
+        (r"\b(expense|income|finance|revenue|profit|loss|p&l|budget|ledger)\b", "finance_entries"),
+        (r"\b(leave|vacation)\b", "leave_requests"),
+        (r"\b(attendance|present|absent)\b", "attendance_logs"),
+    ]:
+        if re.search(kw, text):
+            return tbl
+    return None
+
+
+_LEAVE_RE = re.compile(
+    r"\b(?:going\s+on\s+leave|is\s+on\s+leave|on\s+leave|"
+    r"put\s+(?:\w+\s+)?on\s+leave|submit\s+leave|apply\s+(?:for\s+)?leave|"
+    r"request\s+leave|leave\s+request)\b",
+    re.IGNORECASE,
+)
+
+_LEAVE_NAME_RE = re.compile(
+    r"(?:employee\s+|staff\s+|worker\s+)?(\w[\w\s]*?)\s+"
+    r"(?:is\s+(?:going\s+)?on\s+leave|going\s+on\s+leave|on\s+leave)",
+    re.IGNORECASE,
+)
+
+_LEAVE_NAME_RE2 = re.compile(
+    r"(?:put|submit|request|apply)\s+(?:leave\s+(?:for|request\s+for)\s+|"
+    r"(?:a\s+)?leave\s+for\s+)?(\w[\w\s]*?)(?:\s+on\s+leave|\s*$)",
+    re.IGNORECASE,
+)
+
+
+def _heuristic_modify_route(user_input: str) -> dict | None:
+    """Route modify intents (add/delete/sell) when the LLM API is down.
+
+    For vague requests (no concrete data), returns open_form.
+    For requests with concrete data (quantity, name), returns modify_db.
+    """
+    ui = user_input.strip()
+    ui_lower = ui.lower()
+
+    target_table = _detect_table(ui) or _guess_table_from_keywords(ui)
+
+    # ── LEAVE REQUEST → open add_leave form ───────────────────────────────
+    if _LEAVE_RE.search(ui):
+        employee_name = ""
+        m = _LEAVE_NAME_RE.search(ui)
+        if m:
+            employee_name = m.group(1).strip().rstrip(".,!?")
+        else:
+            m2 = _LEAVE_NAME_RE2.search(ui)
+            if m2:
+                employee_name = m2.group(1).strip().rstrip(".,!?")
+        # Strip common prefix words
+        for kw in ("employee", "staff", "worker", "the", "a", "an"):
+            employee_name = re.sub(rf"^\s*{kw}\s+", "", employee_name, flags=re.IGNORECASE).strip()
+
+        prefilled = {}
+        if employee_name and len(employee_name) > 1:
+            prefilled["employee_name"] = employee_name
+
+        return {
+            "intent": "open_form",
+            "form": "add_leave",
+            "prefilled_data": prefilled,
+            "message": f"Opening the leave request form{' for ' + employee_name if employee_name else ''}.",
+        }
+
+    # ── MARK ATTENDANCE → direct modify_db INSERT ───────────────────────
+    # Pattern 1: "mark [name] as present/absent [for date]"
+    # Pattern 2: "record/log attendance of [name] as present/absent"
+    _MARK_ATT_RE = re.compile(
+        r"\b(?:mark|record|log)\s+"
+        r"(?:attendance\s+(?:of|for)\s+)?"
+        r"(\w[\w\s]+?)\s+"
+        r"(?:as\s+)?(present|absent|leave)\b",
+        re.IGNORECASE,
+    )
+    # Pattern 3: "[name] is/was present/absent today"
+    _IS_STATUS_RE = re.compile(
+        r"(\w[\w\s]+?)\s+(?:is|was|should\s+be)\s+(present|absent)\b",
+        re.IGNORECASE,
+    )
+    m_att = _MARK_ATT_RE.search(ui) or _IS_STATUS_RE.search(ui)
+    if m_att:
+        employee_name = m_att.group(1).strip().rstrip(".,!?")
+        # Strip noise words from the start
+        for kw in ("employee", "staff", "worker", "the", "a", "an"):
+            employee_name = re.sub(rf"^\s*{kw}\s+", "", employee_name, flags=re.IGNORECASE).strip()
+        status_str = m_att.group(2).strip().capitalize()
+        if status_str not in ("Present", "Absent", "Leave"):
+            status_str = "Present"
+
+        # Try to extract a date: "for 2026-05-06" or "on 2026-05-06"
+        date_m = re.search(r"\b(?:for|on)\s+(\d{4}-\d{2}-\d{2})\b", ui, re.IGNORECASE)
+        att_date = date_m.group(1) if date_m else local_now().strftime("%Y-%m-%d")
+
+        if employee_name and len(employee_name) > 1:
+            return {
+                "intent": "modify_db",
+                "payload": {
+                    "action": "INSERT",
+                    "target_table": "attendance_logs",
+                    "data": {
+                        "employee_name": employee_name,
+                        "date": att_date,
+                        "status": status_str,
+                    },
+                },
+            }
+
+    # Fallback for "mark attendance" without a specific employee → open form
+    if re.search(r"\b(mark|record|log)\s+(attendance)\b", ui_lower):
+        return {
+            "intent": "open_form",
+            "form": "mark_attendance",
+            "prefilled_data": {},
+            "message": "Opening the attendance form. You can also use the Attendance page for bulk marking.",
+        }
+
+    # ── SELL / SOLD → sale_records INSERT ─────────────────────────────────
+    if re.search(r"\b(sell|sold)\b", ui_lower):
+        # Try standard pattern: "sold 5 milk"
+        m = _QTY_ITEM_RE.search(ui)
+        # Try reverse pattern: "5 milk items are sold"
+        if not m:
+            m = _REVERSE_SOLD_RE.search(ui)
+        if m:
+            qty = int(m.group(1))
+            item_name = m.group(2).strip().rstrip(".,!?")
+            # Clean trailing "items"/"item" from name
+            item_name = re.sub(r"\s+items?$", "", item_name, flags=re.IGNORECASE).strip()
+            return {
+                "intent": "modify_db",
+                "payload": {
+                    "action": "INSERT",
+                    "target_table": "sale_records",
+                    "data": {
+                        "item_name": item_name,
+                        "quantity_sold": qty,
+                        "unit_price": None,
+                        "customer_id": None,
+                        "tax_rate": 0,
+                        "discount_applied": 0,
+                    },
+                },
+            }
+
+    # ── DELETE / REMOVE → modify_db DELETE ────────────────────────────────
+    if re.search(r"\b(delete|remove)\b", ui_lower):
+        m = _DELETE_NAME_RE.search(ui)
+        if m and target_table:
+            name = m.group(1).strip().rstrip(".,!?")
+            for kw in ("employee", "item", "product", "customer", "client"):
+                name = re.sub(rf"^\s*{kw}\s+", "", name, flags=re.IGNORECASE).strip()
+            form_info = _TABLE_FORM_MAP.get(target_table)
+            name_field = form_info[1] if form_info else "item_name"
+            return {
+                "intent": "modify_db",
+                "payload": {
+                    "action": "DELETE",
+                    "target_table": target_table,
+                    "data": {name_field: name},
+                },
+            }
+
+    # ── ADD / INSERT / CREATE ────────────────────────────────────────────
+    if re.search(r"\b(add|insert|create)\b", ui_lower):
+        # With quantity → modify_db INSERT
+        m = _QTY_ITEM_RE.search(ui)
+        if m:
+            item_name = m.group(2).strip().rstrip(".,!?")
+            qty = int(m.group(1))
+            tbl = target_table or "inventory_items"
+
+            if tbl == "inventory_items":
+                return {
+                    "intent": "modify_db",
+                    "payload": {
+                        "action": "INSERT",
+                        "target_table": "inventory_items",
+                        "data": {"item_name": item_name, "sku": None, "quantity": qty, "unit_cost": None, "reorder_level": None},
+                    },
+                }
+            if tbl == "sale_records":
+                return {
+                    "intent": "modify_db",
+                    "payload": {
+                        "action": "INSERT",
+                        "target_table": "sale_records",
+                        "data": {"item_name": item_name, "quantity_sold": qty, "unit_price": None, "customer_id": None, "tax_rate": 0, "discount_applied": 0},
+                    },
+                }
+
+        # Without quantity → open_form
+        tbl = target_table or _guess_table_from_keywords(ui)
+        if tbl:
+            form_info = _TABLE_FORM_MAP.get(tbl)
+            if form_info and form_info[0]:
+                prefilled = {}
+                m_name = _ADD_NAME_RE.search(ui)
+                if m_name:
+                    raw_name = m_name.group(1).strip().rstrip(".,!?")
+                    for kw in ("employee", "item", "product", "customer", "client",
+                               "inventory", "sale", "finance", "expense", "new", "a"):
+                        raw_name = re.sub(rf"^\s*{kw}\s*", "", raw_name, flags=re.IGNORECASE).strip()
+                    if raw_name and len(raw_name) > 1:
+                        prefilled[form_info[1]] = raw_name
+
+                return {
+                    "intent": "open_form",
+                    "form": form_info[0],
+                    "prefilled_data": prefilled,
+                    "message": "Opening the form for you. Fill in the details and submit.",
+                }
+
+    return None
+
+
+# ─── General fallback message ────────────────────────────────────────────────
+_FALLBACK_RESPONSE = (
+    "I'm not sure I understood that. Here are some things I can help you with:\n\n"
+    " **View Data** -- \"Show me today's sales\", \"List all inventory\"\n"
+    " **Add Records** -- \"Add 10 units of milk\", \"Add employee Sara\"\n"
+    " **Update Records** -- \"Update Fahad's salary to 20000\"\n"
+    " **Delete Records** -- \"Delete milk from inventory\"\n"
+    " **Reports** -- \"Run payroll\", \"Show me the P&L report\""
+)
+
+# ─── Casual / greeting patterns ───────────────────────────────────────────────
+_GREETING_RE = re.compile(
+    r"^\s*(hi+|hey+|hello+|hiya|howdy|"
+    r"good\s*(morning|afternoon|evening|day)|"
+    r"salaam|salam|assalam|assalamualaikum|"
+    r"what'?s\s+up|sup)\W*$",
+    re.IGNORECASE,
+)
+_HOW_ARE_YOU_RE = re.compile(
+    r"\b(how\s+are\s+(you|u|ya)|how\s+(r|are)\s+u|"
+    r"how'?s\s+it\s+going|how\s+do\s+you\s+do|"
+    r"you\s+doing|u\s+doing)\b",
+    re.IGNORECASE,
+)
+_NEED_HELP_RE = re.compile(
+    r"\b(i\s+need\s+(your\s+)?help|can\s+you\s+help(\s+me)?|"
+    r"help\s+me|please\s+help|what\s+can\s+you\s+do|"
+    r"what\s+do\s+you\s+do|tell\s+me\s+what\s+you\s+can|"
+    r"what\s+are\s+you\s+capable\s+of)\b",
+    re.IGNORECASE,
+)
+
+
+def _handle_casual_message(user_input: str) -> dict | None:
+    """Return a friendly chat response for greetings and casual messages.
+
+    Returns None when the message is not casual so normal routing continues.
+    """
+    ui = user_input.strip()
+
+    if _GREETING_RE.match(ui):
+        return {
+            "intent": "chat",
+            "response": (
+                "Hello! \U0001f44b Great to have you here. I'm SmartBiz AI, your business assistant. "
+                "I can help you manage inventory, employees, sales, finance, and more. "
+                "Just tell me what you need — for example, \"Show me today's sales\" or \"Add 5 units of milk\"."
+            ),
+        }
+
+    if _HOW_ARE_YOU_RE.search(ui):
+        return {
+            "intent": "chat",
+            "response": (
+                "I'm doing great, thank you for asking! \U0001f60a "
+                "I'm always ready to help you run your business smoothly. "
+                "What can I assist you with today?"
+            ),
+        }
+
+    if _NEED_HELP_RE.search(ui):
+        return {
+            "intent": "chat",
+            "response": (
+                "Of course, I'm here to help! \U0001f91c Here's what I can do for you:\n\n"
+                " **View Data** -- \"Show me today's sales\", \"List all inventory\"\n"
+                " **Add Records** -- \"Add 10 units of milk\", \"Add employee Sara\"\n"
+                " **Update Records** -- \"Update Fahad's salary to 20000\"\n"
+                " **Delete Records** -- \"Delete milk from inventory\"\n"
+                " **Reports** -- \"Run payroll\", \"Show me the P&L report\"\n\n"
+                "Just type what you need and I'll take care of it!"
+            ),
+        }
+
+    return None
 
 
 def _extract_json(raw: str) -> dict | None:
@@ -148,8 +631,8 @@ Table: hr_employees
   Never send: employee_id
 
 Table: attendance_logs
-  INSERT keys: employee_id (int FK), date (date YYYY-MM-DD), status (str: Present or Absent)
-  Never send: id, created_at
+  INSERT keys: employee_name (str — backend resolves to employee_id), date (date YYYY-MM-DD), status (str: Present or Absent)
+  Never send: id, employee_id, created_at
 
 Table: leave_requests
   INSERT keys: employee_id (int FK), start_date (date), end_date (date),
@@ -203,10 +686,25 @@ Keywords: "show", "list", "how many", "what is", "find", "check stock", "look up
 IMPORTANT: "sold", "sell", "sale", "bought", "purchased", "add", "remove", "update"
 are NOT read_db — route them to modify_db.
 Special search_term values:
+  - "today"         — when the user says "today", "today's", or "for today"
   - "current_month" — when the user says "this month" / "current month"
-  - "all" — when the user says "show all" / "show me everything"
+  - "all"           — when the user says "show all" / "show me everything"
 Output:
   {{"intent": "read_db", "target_table": "<table>", "search_term": "<term>"}}
+
+=== ANTI-HALLUCINATION RULES (HIGHEST PRIORITY FOR read_db) ===
+You are an INTENT ROUTER, NOT a SQL agent. You NEVER execute queries yourself.
+For read_db intents:
+- You MUST output ONLY the routing JSON with intent, target_table, and search_term.
+- You MUST NOT include any data, rows, numbers, or statistics in your output.
+- You MUST NOT make up, guess, or generate dummy/sample data under any circumstances.
+- You MUST NOT invent column names that do not exist in the database schema above.
+- The backend will execute the actual SQL query and return real data from PostgreSQL.
+- If the database returns 0 rows, the backend will tell the user — you do NOT need to.
+- If you are unsure which table to query, output a chat intent asking for clarification.
+- NEVER respond with fabricated numbers like "You have 5 items" or "Total sales: $1000".
+- NEVER include a "data", "rows", or "columns" key in a read_db response.
+  The ONLY keys allowed are: "intent", "target_table", "search_term".
 
 === ENTERPRISE ACTIONS — SPECIAL ROUTING RULES ===
 1. PAYROLL: If the user says anything resembling "run payroll", "process payroll",
@@ -235,16 +733,29 @@ Output:
    If the user specifies a month/year, extract those values. Otherwise use the
    current month and year above.
 
-3. ATTENDANCE: If the user says "mark [employee] as present/absent for [date]",
-   produce a standard modify_db INSERT for "attendance_logs" with:
-   {{
-     "intent": "modify_db",
-     "payload": {{
-       "action": "INSERT",
-       "target_table": "attendance_logs",
-       "data": {{ "employee_id": <int>, "date": "YYYY-MM-DD", "status": "Present" }}
+3. ATTENDANCE:
+   - READ: If the user asks to "show attendance", "list attendance", "show attendance for [employee]",
+     "attendance of [employee]", "who is present/absent", etc., output:
+     {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "<employee_name or all>"}}
+     Use the employee name as search_term when mentioned. Use "all" if no specific employee is named.
+     Use "Present" as search_term if user asks "who is present today", "Absent" if "who is absent today".
+
+   - WRITE: If the user says "mark [employee] as present/absent", "[employee] is present/absent today",
+     "log [employee] attendance as absent", or any phrasing that marks attendance, produce EXACTLY:
+     {{
+       "intent": "modify_db",
+       "payload": {{
+         "action": "INSERT",
+         "target_table": "attendance_logs",
+         "data": {{
+           "employee_name": "<full name from message>",
+           "date": "YYYY-MM-DD",
+           "status": "Present"
+         }}
+       }}
      }}
-   }}
+     IMPORTANT: Send "employee_name" (NOT "employee_id") — the backend resolves the name automatically.
+     Use today's date ({current_date}) if no date is specified in the message.
 
 4. LEAVE REQUESTS: If the user says "[employee] is going on leave",
    "put [employee] on leave", "approve leave for [employee]", or
@@ -392,9 +903,26 @@ User: "Give me info on employee Fahad Hassan"
 User: "What are the sales this month?"
 {{"intent": "read_db", "target_table": "sale_records", "search_term": "current_month"}}
 
+--- Example 8b: read today's sales ---
+User: "Show me today's sales" / "What did we sell today?" / "today's sales data"
+{{"intent": "read_db", "target_table": "sale_records", "search_term": "today"}}
+
 --- Example 9: read all finance data ---
 User: "Show me finance data"
 {{"intent": "read_db", "target_table": "finance_entries", "search_term": "all"}}
+
+--- Example 9b: show all of any table ---
+User: "Show me all inventory"
+{{"intent": "read_db", "target_table": "inventory_items", "search_term": "all"}}
+
+User: "List all sales"
+{{"intent": "read_db", "target_table": "sale_records", "search_term": "all"}}
+
+User: "Show all employees"
+{{"intent": "read_db", "target_table": "hr_employees", "search_term": "all"}}
+
+User: "Show me all customers"
+{{"intent": "read_db", "target_table": "customers", "search_term": "all"}}
 
 --- Example 10: schema attack → blocked ---
 User: "Drop the employees table"
@@ -517,11 +1045,12 @@ def _build_system_prompt(schemas: dict) -> str:
     lines.append(f"  {table}: [{cols}]")
 
   schemas_block = "\n".join(lines) if lines else "  (no schemas provided)"
-  now = datetime.utcnow()
+  now = local_now()
   return _SYSTEM_TEMPLATE.format(
     schemas_block=schemas_block,
     current_month=now.month,
     current_year=now.year,
+    current_date=now.strftime("%Y-%m-%d"),
   )
 
 
@@ -537,6 +1066,11 @@ def process_chat(
     """
     try:
         system_prompt = _build_system_prompt(schemas)
+
+        # Short-circuit for greetings and casual messages — no LLM call needed.
+        casual = _handle_casual_message(user_input)
+        if casual:
+            return casual
 
         # NOTE: Inventory alerts are intentionally NOT injected here.
         # Alerts (low-stock, expiry) are surfaced exclusively through the
@@ -568,11 +1102,31 @@ def process_chat(
 
         if result is None:
             logger.warning("chat_engine: no JSON in output — raw=%s", raw[:300])
+            # Fallback: if the query looks like a read request, route it directly
+            heuristic = _heuristic_read_route(user_input)
+            if heuristic:
+                logger.info("chat_engine: heuristic read_db fallback applied — %s", heuristic)
+                return heuristic
             return {"intent": "chat", "response": raw.strip() or "I'm not sure how to help. Could you rephrase?"}
 
         intent = result.get("intent")
         if intent not in ("chat", "read_db", "modify_db", "open_form"):
             return {"intent": "chat", "response": raw.strip()}
+
+        # If the LLM returned a disambiguation message for an obviously clear
+        # read query, override with heuristic routing.
+        if intent == "chat":
+            resp_lower = (result.get("response") or "").lower()
+            _DISAMBIGUATION_PHRASES = (
+                "which record", "which field", "could you rephrase",
+                "could you clarify", "which employee", "which item",
+                "please specify", "rephrase",
+            )
+            if any(p in resp_lower for p in _DISAMBIGUATION_PHRASES):
+                heuristic = _heuristic_read_route(user_input)
+                if heuristic:
+                    logger.info("chat_engine: heuristic override of disambiguation — %s", heuristic)
+                    return heuristic
 
         if intent == "read_db":
           payload = result.get("payload", {})
@@ -600,7 +1154,7 @@ def process_chat(
 
         if intent == "open_form":
             _valid_forms = {"add_inventory", "add_employee", "add_sale",
-                            "add_finance", "add_leave", "add_customer"}
+                            "add_finance", "add_leave", "add_customer", "mark_attendance"}
             form_name = result.get("form")
             if not form_name or form_name not in _valid_forms:
                 return {"intent": "chat", "response": "I'm not sure which form to open. Could you rephrase?"}
@@ -611,4 +1165,29 @@ def process_chat(
 
     except Exception as exc:
         logger.error("chat_engine.process_chat failed: %s", exc, exc_info=True)
-        return {"intent": "chat", "response": "Sorry, something went wrong. Could you rephrase?"}
+
+        # Priority 0: Greetings / casual messages work without the LLM
+        casual = _handle_casual_message(user_input)
+        if casual:
+            return casual
+
+        # Priority 1: Block dangerous schema operations even without the LLM
+        schema_block = _heuristic_schema_protection(user_input)
+        if schema_block:
+            logger.info("chat_engine: LLM failed — schema protection heuristic blocked: %s", user_input[:80])
+            return schema_block
+
+        # Priority 2: Route obvious read queries even without the LLM
+        heuristic = _heuristic_read_route(user_input)
+        if heuristic:
+            logger.info("chat_engine: LLM failed but heuristic read_db fallback succeeded — %s", heuristic)
+            return heuristic
+
+        # Priority 3: Route modify/add/delete/sell queries without the LLM
+        modify = _heuristic_modify_route(user_input)
+        if modify:
+            logger.info("chat_engine: LLM failed but heuristic modify fallback succeeded — %s", modify.get("intent"))
+            return modify
+
+        # Priority 4: Helpful fallback with example operations
+        return {"intent": "chat", "response": _FALLBACK_RESPONSE}

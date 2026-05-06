@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime
+from tz_utils import local_now
 from typing import Any, Dict, List, Optional
 
 from sqlmodel import Session, col, select
@@ -135,7 +136,7 @@ def _sanitize_data(data: dict) -> dict:
 
         if isinstance(value, str) and ("{{" in value or "}}" in value or value.strip().startswith("<")):
             if any(fl.endswith(s) or fl == s.lstrip("_") for s in _date_suffixes):
-                sanitized[field] = datetime.now().isoformat()
+                sanitized[field] = local_now().isoformat()
             else:
                 sanitized[field] = None
             continue
@@ -313,22 +314,43 @@ def execute_sale_cascade(data: dict, session: Session) -> dict:
 
     total_amount = quantity_sold * unit_cost
 
-    # Step 3 -- Insert sale record
+    # Step 3 -- Resolve or auto-create Customer record
+    resolved_customer_id: Optional[int] = None
+    raw_customer_id = data.get("customer_id")
+    raw_customer_name = (data.get("customer_name") or "").strip()
+    if raw_customer_id:
+        resolved_customer_id = int(raw_customer_id)
+    elif raw_customer_name and raw_customer_name.lower() != "walk-in":
+        existing_cust = session.exec(
+            select(Customer).where(
+                func.lower(Customer.full_name) == raw_customer_name.lower()
+            )
+        ).first()
+        if existing_cust:
+            resolved_customer_id = existing_cust.id
+        else:
+            new_cust = Customer(full_name=raw_customer_name)
+            session.add(new_cust)
+            session.flush()
+            resolved_customer_id = new_cust.id
+
+    # Step 4 -- Insert sale record
     sale = SaleRecord(
         item_id=first_batch_id,
-        customer_name=data.get("customer_name") or "Walk-in",
+        customer_name=raw_customer_name or "Walk-in",
+        customer_id=resolved_customer_id,
         quantity_sold=quantity_sold,
         sale_price=total_amount,
-        sale_date=datetime.now(),
+        sale_date=local_now(),
     )
     session.add(sale)
 
-    # Step 4 -- Insert finance entry
+    # Step 5 -- Insert finance entry
     fin = FinanceEntry(
         entry_type="REVENUE",
         amount=total_amount,
         description=f"Sale: {item_name} x {quantity_sold}",
-        entry_date=datetime.now(),
+        entry_date=local_now(),
     )
     session.add(fin)
 
@@ -627,7 +649,7 @@ def execute_batch_inventory(payload: dict) -> dict:
                     customer_name = item.get("customer_name") or "Walk-in",
                     quantity_sold = qty_to_deduct,
                     sale_price    = sale_price,
-                    sale_date     = datetime.utcnow(),
+                    sale_date     = local_now(),
                 )
                 session.add(sale)
 
@@ -636,7 +658,7 @@ def execute_batch_inventory(payload: dict) -> dict:
                     entry_type        = "Income",
                     amount            = sale_price,
                     description       = f"Sale of {qty_to_deduct}x {item_name} (OCR receipt, FIFO deduction)",
-                    entry_date        = datetime.utcnow(),
+                    entry_date        = local_now(),
                     expense_category  = None,
                 )
                 session.add(finance)
@@ -814,7 +836,7 @@ def execute_single_action(action_dict: dict) -> dict:
                     raw_active      = cast_data.get("is_active")
                     is_active_val   = bool(raw_active) if raw_active is not None else True
                     jd_raw          = cast_data.get("joining_date")
-                    joining_dt: datetime = jd_raw if isinstance(jd_raw, datetime) else datetime.utcnow()
+                    joining_dt: datetime = jd_raw if isinstance(jd_raw, datetime) else local_now()
                     record = HREmployee(
                         full_name    = cast_data.get("full_name", "Unknown"),
                         department   = cast_data.get("department"),
@@ -879,7 +901,59 @@ def execute_single_action(action_dict: dict) -> dict:
                         ),
                     }
 
-                # Generic INSERT (finance_entries, attendance_logs, etc.)
+                # ── Attendance log: resolve employee_name → employee_id, upsert ──
+                if target_table == "attendance_logs":
+                    employee_name = (
+                        cast_data.pop("employee_name", None)
+                        or cast_data.pop("full_name", None)
+                    )
+                    if employee_name:
+                        emp_query = select(HREmployee).where(
+                            func.lower(HREmployee.full_name).contains(employee_name.strip().lower())
+                        )
+                        employee = session.exec(emp_query).first()
+                        if not employee:
+                            return {"ok": False, "message": f"Employee '{employee_name}' not found. Check the name and try again."}
+                        emp_id = employee.employee_id or 0
+                        emp_label = employee.full_name
+                    elif "employee_id" in cast_data:
+                        emp_id = int(cast_data.pop("employee_id"))
+                        emp_label = str(emp_id)
+                    else:
+                        return {"ok": False, "message": "employee_name is required to mark attendance."}
+
+                    from datetime import date as _date_type
+                    raw_date = cast_data.get("date")
+                    if raw_date and str(raw_date).strip() not in ("", "today"):
+                        try:
+                            att_date = _date_type.fromisoformat(str(raw_date)[:10])
+                        except ValueError:
+                            att_date = local_now().date()
+                    else:
+                        att_date = local_now().date()
+
+                    status_val = str(cast_data.get("status", "Present")).strip().capitalize()
+                    if status_val not in ("Present", "Absent", "Leave"):
+                        status_val = "Present"
+
+                    existing = session.exec(
+                        select(AttendanceLog)
+                        .where(AttendanceLog.employee_id == emp_id)
+                        .where(AttendanceLog.date == att_date)
+                    ).first()
+
+                    if existing:
+                        existing.status = status_val
+                        session.add(existing)
+                        session.commit()
+                        return {"ok": True, "message": f"Attendance updated: {emp_label} marked as {status_val} on {att_date}."}
+                    else:
+                        att_rec = AttendanceLog(employee_id=emp_id, date=att_date, status=status_val)
+                        session.add(att_rec)
+                        session.commit()
+                        return {"ok": True, "message": f"Attendance marked: {emp_label} is {status_val} on {att_date}."}
+
+                # Generic INSERT (finance_entries, etc.)
                 # Remove keys the model does not accept
                 clean = {k: v for k, v in cast_data.items() if v is not None or k in ("description", "department")}
                 record = model_cls(**clean)

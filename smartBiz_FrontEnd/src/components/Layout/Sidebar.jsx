@@ -7,10 +7,12 @@ import {
   HiOutlineShoppingCart,
   HiOutlineBanknotes,
   HiOutlineUsers,
+  HiOutlineUserGroup,
   HiOutlineCpuChip,
   HiOutlineChevronLeft,
   HiOutlineChevronRight,
   HiOutlineArrowRightOnRectangle,
+  HiOutlineClipboardDocumentCheck,
 } from 'react-icons/hi2';
 import useAuthStore from '@/stores/authStore';
 import './Sidebar.css';
@@ -24,6 +26,8 @@ const navItems = [
   { path: '/sales', label: 'Sales', icon: HiOutlineShoppingCart },
   { path: '/finance', label: 'Finance', icon: HiOutlineBanknotes },
   { path: '/hr', label: 'HR', icon: HiOutlineUsers },
+  { path: '/attendance', label: 'Attendance', icon: HiOutlineClipboardDocumentCheck },
+  { path: '/customers', label: 'Customers', icon: HiOutlineUserGroup },
 ];
 
 export default function Sidebar({ collapsed, onToggle }) {

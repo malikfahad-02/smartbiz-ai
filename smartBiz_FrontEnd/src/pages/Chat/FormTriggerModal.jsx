@@ -85,6 +85,16 @@ const FORM_CONFIG = {
       { key: 'address',      label: 'Address',      type: 'text' },
     ],
   },
+  mark_attendance: {
+    title: 'Mark Attendance',
+    table: 'attendance_logs',
+    action: 'INSERT',
+    fields: [
+      { key: 'employee_name', label: 'Employee Name', type: 'text', required: true },
+      { key: 'date',          label: 'Date',          type: 'date', required: true },
+      { key: 'status',        label: 'Status',        type: 'select', options: ['Present', 'Absent', 'Leave'], required: true },
+    ],
+  },
 };
 
 // ── Reusable single-field renderer ───────────────────────────────────────────

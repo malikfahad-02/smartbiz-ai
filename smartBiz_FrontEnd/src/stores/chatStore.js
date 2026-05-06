@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { sendChat, confirmAction, getEmployeeById, updateEmployeeById } from '@/services/api';
 
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
+
 const useChatStore = create((set, get) => ({
   messages: [
     {
@@ -25,14 +27,14 @@ const useChatStore = create((set, get) => ({
     if (!tableData) return;
     set({ pdfLoading: true });
     try {
-      const res = await fetch('http://localhost:8000/api/reports/generate', {
+      const res = await fetch(`${API_BASE}/api/reports/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(tableData),
       });
       const result = await res.json();
       if (result.pdf_url) {
-        const fileRes = await fetch(`http://localhost:8000${result.pdf_url}`);
+        const fileRes = await fetch(`${API_BASE}${result.pdf_url}`);
         const blob = await fileRes.blob();
         const blobUrl = window.URL.createObjectURL(blob);
         const link = document.createElement('a');
@@ -134,8 +136,8 @@ const useChatStore = create((set, get) => ({
       }
 
       const data = result.data;
-
-      // ── Safety net: if backend returned embedded modify_db JSON as a plain
+      // DEBUG: log what the API returns — remove once confirmed working
+      console.log('[chat] intent:', data?.intent, '| table_data:', data?.table_data ? '✓' : '✗ null/undefined');
       //    chat response (happens when LLM outputs JSON but extraction failed),
       //    re-parse and reroute to the modify_db branch.
       if (data.intent !== 'modify_db' && typeof data.response === 'string') {

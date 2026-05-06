@@ -6,6 +6,8 @@ const useDataStore = create((set, get) => ({
   sales: [],
   finance: [],
   hr: [],
+  customers: [],
+  attendance: [],
   loading: {},
   error: {},
 
@@ -15,6 +17,8 @@ const useDataStore = create((set, get) => ({
       sales: 'sale_records',
       finance: 'finance_entries',
       hr: 'hr_employees',
+      customers: 'customers',
+      attendance: 'attendance_logs',
     };
 
     set((state) => ({
@@ -44,6 +48,8 @@ const useDataStore = create((set, get) => ({
       sales: 'sale_records',
       finance: 'finance_entries',
       hr: 'hr_employees',
+      customers: 'customers',
+      attendance: 'attendance_logs',
     };
 
     set((state) => ({

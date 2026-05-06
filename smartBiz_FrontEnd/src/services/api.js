@@ -158,3 +158,26 @@ export async function updateEmployeeById(employeeId, updates) {
 export async function getLowStockAlerts() {
   return request('/api/alerts/low-stock');
 }
+
+/**
+ * GET /api/hr/attendance?date=YYYY-MM-DD
+ * Fetch attendance records for a given date with employee names.
+ * @param {string} dateStr - Date in YYYY-MM-DD format (defaults to today)
+ */
+export async function getAttendance(dateStr = '') {
+  const params = dateStr ? `?date=${dateStr}` : '';
+  return request(`/api/hr/attendance${params}`);
+}
+
+/**
+ * POST /api/hr/attendance/mark
+ * Bulk mark attendance for employees on a given date.
+ * @param {string} dateStr - Date in YYYY-MM-DD format
+ * @param {Array} records - [{employee_id: int, status: string}]
+ */
+export async function markAttendance(dateStr, records) {
+  return request('/api/hr/attendance/mark', {
+    method: 'POST',
+    body: JSON.stringify({ date: dateStr, records }),
+  });
+}

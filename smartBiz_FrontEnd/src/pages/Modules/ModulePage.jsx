@@ -104,6 +104,19 @@ const moduleConfigs = {
       }},
     ],
   },
+  customers: {
+    title: 'Customers',
+    key: 'customers',
+    columns: [
+      { key: 'id', label: 'ID', width: '60px' },
+      { key: 'full_name', label: 'Full Name' },
+      { key: 'email', label: 'Email' },
+      { key: 'phone', label: 'Phone' },
+      { key: 'company_name', label: 'Company' },
+      { key: 'address', label: 'Address' },
+      { key: 'created_at', label: 'Created', format: 'date' },
+    ],
+  },
 };
 
 const PAGE_SIZE = 10;

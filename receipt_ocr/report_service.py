@@ -2,6 +2,7 @@
 from __future__ import annotations
 import os
 from datetime import datetime
+from tz_utils import local_now
 from fpdf import FPDF
 
 REPORTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports")
@@ -15,7 +16,7 @@ def generate_table_pdf(title: str, content: str) -> str | None:
     Never raises — PDF failure must not break the chat response.
     """
     try:
-        filename = f"report_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}.pdf"
+        filename = f"report_{local_now().strftime('%Y%m%d%H%M%S')}.pdf"
         filepath = os.path.join(REPORTS_DIR, filename)
 
         pdf = FPDF()
@@ -31,7 +32,7 @@ def generate_table_pdf(title: str, content: str) -> str | None:
         pdf.set_text_color(120, 120, 120)
         pdf.cell(
             0, 6,
-            f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+            f"Generated: {local_now().strftime('%Y-%m-%d %H:%M PKT')}",
             new_x="LMARGIN", new_y="NEXT",
         )
         pdf.ln(4)

@@ -31,12 +31,13 @@ import json
 import logging
 import os
 from datetime import date as DateType, datetime, timedelta
+from tz_utils import local_now
 from typing import Any, ClassVar, Dict, List, Optional
 
 # Load .env file into os.environ (no-op if python-dotenv not installed)
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 except ImportError:
     pass
 
@@ -93,7 +94,7 @@ class InventoryItem(SQLModel, table=True):
     expiry_date: Optional[DateType] = Field(default=None)
 
     # created_at — used as FIFO fallback sort key when expiry_date is equal
-    created_at: Optional[datetime] = Field(default_factory=datetime.utcnow)
+    created_at: Optional[datetime] = Field(default_factory=local_now)
 
 
 class SaleRecord(SQLModel, table=True):
@@ -109,7 +110,7 @@ class SaleRecord(SQLModel, table=True):
     quantity_sold: int = Field(default=1)
     unit_price: Optional[float] = Field(default=0.0)
     sale_price: float = Field(default=0.0)  # kept for backward compatibility
-    sale_date: datetime = Field(default_factory=datetime.utcnow)
+    sale_date: datetime = Field(default_factory=local_now)
     subtotal: Optional[float] = Field(default=None)
     discount_applied: Optional[float] = Field(default=0.0)
     tax_rate: Optional[float] = Field(default=0.0)
@@ -128,8 +129,8 @@ class FinanceEntry(SQLModel, table=True):
     amount: float = Field(default=0.0)
     expense_category: Optional[str] = Field(default=None, index=True)
     description: Optional[str] = None
-    entry_date: datetime = Field(default_factory=datetime.utcnow)
-    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    entry_date: datetime = Field(default_factory=local_now)
+    created_at: datetime = Field(default_factory=local_now, index=True)
 
 
 class HREmployee(SQLModel, table=True):
@@ -143,7 +144,7 @@ class HREmployee(SQLModel, table=True):
     salary: float = Field(default=0.0)
     base_salary: Optional[float] = Field(default=None)
     is_active: bool = Field(default=True, index=True)
-    joining_date: datetime = Field(default_factory=datetime.utcnow)
+    joining_date: datetime = Field(default_factory=local_now)
 
 
 class AttendanceLog(SQLModel, table=True):
@@ -155,7 +156,7 @@ class AttendanceLog(SQLModel, table=True):
     employee_id: int = Field(foreign_key="hr_employees.employee_id", index=True)
     date: DateType = Field(index=True)
     status: str = Field(default="Present")
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=local_now)
 
 
 class LeaveRequest(SQLModel, table=True):
@@ -170,7 +171,7 @@ class LeaveRequest(SQLModel, table=True):
     reason: Optional[str] = Field(default=None)
     is_paid_leave: bool = Field(default=False)
     status: str = Field(default="Pending")
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=local_now)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -187,7 +188,7 @@ class User(SQLModel, table=True):
     hashed_password: str
     department: str = Field(default="Pending")
     is_approved: bool = Field(default=False)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=local_now)
 
 
 # ── Password hashing ─────────────────────────────────────────────────────────
@@ -211,7 +212,7 @@ class Customer(SQLModel, table=True):
     phone: Optional[str] = Field(default=None)
     address: Optional[str] = Field(default=None)
     company_name: Optional[str] = Field(default=None)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=local_now)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -227,7 +228,7 @@ class ChatMessage(SQLModel, table=True):
     session_id: str = Field(default="default_user", index=True)
     role: str  # "user" or "assistant"
     content: str
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=local_now)
 
 
 def save_chat_message(session_id: str, role: str, content: str, db_session: Session) -> None:
@@ -240,7 +241,7 @@ def save_chat_message(session_id: str, role: str, content: str, db_session: Sess
 
 def get_recent_chat_history(session_id: str, db_session: Session) -> list:
     """Return chat messages from the last 48 hours, oldest first."""
-    cutoff = datetime.utcnow() - timedelta(hours=48)
+    cutoff = local_now() - timedelta(hours=48)
     results = db_session.exec(
         select(ChatMessage)
         .where(ChatMessage.session_id == session_id)
@@ -252,7 +253,7 @@ def get_recent_chat_history(session_id: str, db_session: Session) -> list:
 
 def cleanup_old_chats(db_session: Session) -> None:
     """Delete chat messages older than 48 hours."""
-    cutoff = datetime.utcnow() - timedelta(hours=48)
+    cutoff = local_now() - timedelta(hours=48)
     old_msgs = db_session.exec(
         select(ChatMessage).where(ChatMessage.created_at < cutoff)
     ).all()
@@ -811,6 +812,14 @@ def generate_database_action(
     # ── 5. Sanitise raw output ────────────────────────────────────────────
     # The LLM may wrap output in ```json ... ``` fences.  Strip them.
     sanitised = raw.strip().removeprefix("```json").removesuffix("```").strip()
+
+    # ── 5b. Repair common LLM JSON mistakes ──────────────────────────────
+    # The model sometimes closes objects with )) instead of }} or mixes
+    # closing brackets. Replace )) that appear where }} is expected.
+    import re as _re
+    sanitised = _re.sub(r"\)\)", "}}", sanitised)
+    # Also fix single ) closing an object
+    sanitised = _re.sub(r"(?<=\s)\)(?=[,\]\s])", "}", sanitised)
 
     # ── 6. Parse JSON (Bug-1c fix: accept both array and single-object) ──
     try:
