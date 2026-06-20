@@ -7,7 +7,46 @@
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
 
 /**
- * Generic fetch wrapper with error handling.
+ * Read the JWT from localStorage. Read directly (not via the Zustand store)
+ * to avoid a circular import between api.js and authStore.js.
+ */
+export function getToken() {
+  try {
+    return localStorage.getItem('smartbiz_token');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build request headers with the Authorization bearer token attached.
+ * Use this in any direct fetch() call that hits a protected endpoint.
+ */
+export function authHeaders(extra = {}) {
+  const token = getToken();
+  return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...extra,
+  };
+}
+
+/**
+ * Clear the session and bounce to /login. Called on any 401 response.
+ */
+export function handleUnauthorized() {
+  try {
+    localStorage.removeItem('smartbiz_user');
+    localStorage.removeItem('smartbiz_token');
+  } catch {
+    /* ignore */
+  }
+  if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+    window.location.href = '/login';
+  }
+}
+
+/**
+ * Generic fetch wrapper with error handling + auth.
  */
 async function request(url, options = {}) {
   try {
@@ -16,9 +55,15 @@ async function request(url, options = {}) {
       ...options,
       headers: {
         ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+        ...authHeaders(),
         ...options.headers,
       },
     });
+
+    if (res.status === 401) {
+      handleUnauthorized();
+      return { success: false, error: 'Session expired. Please log in again.' };
+    }
 
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
@@ -183,4 +228,122 @@ export async function markAttendance(dateStr, records) {
     method: 'POST',
     body: JSON.stringify({ date: dateStr, records }),
   });
+}
+
+// ============================================
+// Production & Manufacturing
+// ============================================
+// The /api/production/* endpoints return their payload RAW (a list or a plain
+// dict), not wrapped in { success, data }. normalizeRaw() re-wraps a successful
+// raw response into the { success, data } shape the rest of the UI expects,
+// while leaving the wrapper's own error objects ({ success: false, error })
+// untouched.
+function normalizeRaw(res) {
+  if (res && res.success === false) return res; // request() already flagged an error
+  return { success: true, data: res };
+}
+
+// ============================================
+// Raw Materials (separate table from inventory_items)
+// ============================================
+
+/**
+ * GET /api/data/raw_materials
+ * @param {object} filters - { search: "term" }
+ * @returns {Promise<{success, data: Array}>}
+ */
+export async function fetchRawMaterials(filters = {}) {
+  const params = new URLSearchParams(filters);
+  return request(`/api/data/raw_materials?${params}`);
+}
+
+/**
+ * POST /api/execute-action — create a raw material (INSERT into raw_materials).
+ * @param {object} data - { item_name, sku?, quantity?, unit_cost?, reorder_level?,
+ *                          supplier?, lead_time_days?, material_grade?, ... }
+ */
+export async function createRawMaterial(data) {
+  return request('/api/execute-action', {
+    method: 'POST',
+    body: JSON.stringify({
+      payload: { action: 'INSERT', target_table: 'raw_materials', data },
+    }),
+  });
+}
+
+/**
+ * GET /api/raw-materials/alerts — low-stock + expiry alerts for raw materials.
+ */
+export async function getRawMaterialAlerts() {
+  return request('/api/raw-materials/alerts');
+}
+
+/**
+ * GET /api/production/kpis
+ * @returns {Promise<{success, data: {active_batches, finished_today, units_produced_week, overdue_batches}}>}
+ */
+export async function getProductionKpis() {
+  return normalizeRaw(await request('/api/production/kpis'));
+}
+
+/**
+ * GET /api/production/batches?status=
+ * @param {string} status - Optional status filter (PENDING|ASSEMBLING|QC|FINISHED)
+ * @returns {Promise<{success, data: Array}>}
+ */
+export async function getProductionBatches(status = '') {
+  const q = status ? `?status=${encodeURIComponent(status)}` : '';
+  return normalizeRaw(await request(`/api/production/batches${q}`));
+}
+
+/**
+ * POST /api/production/batches
+ * @param {object} payload - { product_sku, quantity_to_produce, assigned_to_id?, deadline?, notes? }
+ */
+export async function createProductionBatch(payload) {
+  return normalizeRaw(await request('/api/production/batches', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }));
+}
+
+/**
+ * PATCH /api/production/batches/{id}/status  (admin only)
+ * @param {number} batchId
+ * @param {string} status - ASSEMBLING|QC|FINISHED
+ */
+export async function updateBatchStatus(batchId, status) {
+  return normalizeRaw(await request(`/api/production/batches/${batchId}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status }),
+  }));
+}
+
+/**
+ * GET /api/production/bom
+ * @returns {Promise<{success, data: object}>} grouped by finished_product_sku
+ */
+export async function getBomItems() {
+  return normalizeRaw(await request('/api/production/bom'));
+}
+
+/**
+ * POST /api/production/bom  (admin only)
+ * @param {object} payload - { finished_product_sku, raw_material_sku, quantity_per_unit }
+ */
+export async function createBomItem(payload) {
+  return normalizeRaw(await request('/api/production/bom', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }));
+}
+
+/**
+ * DELETE /api/production/bom/{id}  (admin only)
+ * @param {number} bomId
+ */
+export async function deleteBomItem(bomId) {
+  return normalizeRaw(await request(`/api/production/bom/${bomId}`, {
+    method: 'DELETE',
+  }));
 }

@@ -3,6 +3,7 @@ import {
   Settings, X, ShieldCheck, CalendarOff, User, KeyRound, Info,
   CheckCircle, AlertCircle, Building2, GraduationCap, CalendarDays, Brain,
 } from 'lucide-react';
+import { authHeaders } from '@/services/api';
 
 const API = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
 
@@ -101,7 +102,7 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
   // ── API helpers ─────────────────────────────────────────────────────────────
   const fetchPendingUsers = async () => {
     try {
-      const res  = await fetch(`${API}/api/admin/pending-users`);
+      const res  = await fetch(`${API}/api/admin/pending-users`, { headers: authHeaders() });
       const json = await res.json();
       setPendingUsers(Array.isArray(json.data) ? json.data : []);
     } catch (err) {
@@ -111,7 +112,7 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
 
   const fetchApprovedLeaves = async () => {
     try {
-      const res  = await fetch(`${API}/api/admin/approved-leaves`);
+      const res  = await fetch(`${API}/api/admin/approved-leaves`, { headers: authHeaders() });
       const json = await res.json();
       setApprovedLeaves(Array.isArray(json.data) ? json.data : []);
     } catch (err) {
@@ -121,7 +122,7 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
 
   const handleApprove = async (userId) => {
     try {
-      const res  = await fetch(`${API}/api/admin/approve-user/${userId}`, { method: 'POST' });
+      const res  = await fetch(`${API}/api/admin/approve-user/${userId}`, { method: 'POST', headers: authHeaders() });
       const json = await res.json();
       if (json.success) {
         // Optimistic removal — no re-fetch needed
@@ -142,7 +143,7 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
     try {
       const res  = await fetch(`${API}/api/users/update-profile`, {
         method:  'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body:    JSON.stringify({
           user_id: currentUser.id,
           name:    profileForm.name,
@@ -176,7 +177,7 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
     try {
       const res  = await fetch(`${API}/api/users/change-password`, {
         method:  'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body:    JSON.stringify({
           user_id:          currentUser.id,
           current_password: passwordForm.current_password,

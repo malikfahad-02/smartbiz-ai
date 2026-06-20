@@ -19,6 +19,7 @@ import logging
 import os
 import re
 from datetime import datetime
+from time import perf_counter
 from tz_utils import local_now
 
 from typing import cast, Any
@@ -75,6 +76,17 @@ _TABLE_PATTERNS: list[tuple[str, str]] = [
 # Special action keywords
 _PAYROLL_RE = re.compile(r"\b(run\s+payroll|process\s+payroll|pay\s+employees?|calculate\s+salaries?)\b", re.IGNORECASE)
 _PL_RE = re.compile(r"\b(p\s*&\s*l|profit\s+and\s+loss|profit\s*loss|financial\s+report|p\s+and\s+l)\b", re.IGNORECASE)
+
+# Anti-fabrication safety net (defense-in-depth behind the ZERO-FABRICATION LAW
+# prompt rule). If the user asked a factual-sounding question AND the LLM returned
+# a chat answer containing a number, we suspect a fabricated figure and force a
+# real DB lookup instead of letting the number reach the user.
+_LOOKS_FACTUAL_RE = re.compile(
+    r"\b(how many|how much|what is|what's|total|count|sum|average|"
+    r"current stock|balance|revenue|profit|loss|expense|salary|"
+    r"how long|since when|when did)\b", re.IGNORECASE
+)
+_CONTAINS_FABRICATED_NUMBER_RE = re.compile(r"[\$₨]?\s?\d[\d,]*(\.\d+)?")
 
 
 def _heuristic_read_route(user_input: str) -> dict | None:
@@ -454,6 +466,70 @@ def _heuristic_modify_route(user_input: str) -> dict | None:
     return None
 
 
+# ─── Production order heuristic — routes build/produce requests when LLM is down ──
+_PROD_ASSIGN_RE = re.compile(
+    r"\bassign\s+(?P<emp>[\w\s]+?)\s+to\s+(?:build|produce|make|assemble|manufacture)\s+"
+    r"(?P<qty>\d+)\s+(?P<product>.+?)(?:\s+by\s+(?P<deadline>.+))?$",
+    re.IGNORECASE,
+)
+_PROD_VERB_RE = re.compile(
+    r"\b(?:create\s+(?:a\s+)?production\s+order\s+for|produce|manufacture|build|assemble)\s+"
+    r"(?P<qty>\d+)\s+(?P<product>.+?)(?:\s+by\s+(?P<deadline>.+))?$",
+    re.IGNORECASE,
+)
+
+
+def _heuristic_production_route(user_input: str) -> dict | None:
+    """Route a production-order request without the LLM. Returns the raw
+    create_production_order intent dict (resolved downstream in app.handle_chat),
+    or None if the message isn't a production order.
+    """
+    ui = user_input.strip()
+    emp = None
+    m = _PROD_ASSIGN_RE.search(ui)
+    if m:
+        emp = m.group("emp").strip()
+        for kw in ("employee", "staff", "worker", "the"):
+            emp = re.sub(rf"^\s*{kw}\s+", "", emp, flags=re.IGNORECASE).strip()
+        emp = emp or None
+    else:
+        m = _PROD_VERB_RE.search(ui)
+    if not m:
+        return None
+
+    try:
+        qty = int(m.group("qty"))
+    except (TypeError, ValueError):
+        return {
+            "intent": "chat",
+            "response": "I couldn't parse that production order. Please try: "
+                        "'Assign [employee name] to build [quantity] [product name] by [date]'",
+        }
+
+    product = (m.group("product") or "").strip().rstrip(".,!?")
+    product = re.sub(r"^units?\s+of\s+", "", product, flags=re.IGNORECASE).strip()
+    # Drop trailing clauses the regex may have swept in (", due next monday", etc.)
+    product = re.split(r"\s*,|\s+\bdue\b|\s+\bby\b", product, flags=re.IGNORECASE)[0].strip()
+    if not product:
+        return None
+
+    deadline = None
+    dl = m.groupdict().get("deadline")
+    if dl:
+        iso = re.search(r"\d{4}-\d{2}-\d{2}", dl)
+        if iso:
+            deadline = iso.group(0)
+
+    return {
+        "intent": "create_production_order",
+        "product": product,
+        "quantity": qty,
+        "employee_name": emp,
+        "deadline": deadline,
+        "notes": None,
+    }
+
+
 # ─── General fallback message ────────────────────────────────────────────────
 _FALLBACK_RESPONSE = (
     "I'm not sure I understood that. Here are some things I can help you with:\n\n"
@@ -594,6 +670,76 @@ ABSOLUTE OUTPUT CONTRACT — NO EXCEPTIONS
    in "conditions" — never look up by name when an ID is given:
    CORRECT:   "conditions": {{"employee_id": 2}}
    INCORRECT: "conditions": {{"full_name": "SomeName"}}  when ID was provided
+
+=====================================
+
+=====================================
+ZERO-FABRICATION LAW — HIGHEST PRIORITY, OVERRIDES ALL OTHER JUDGEMENT
+=====================================
+You have NO knowledge of this business's actual data beyond what is shown to you
+in the LIVE DATABASE GROUNDING section and the conversation history. You were not
+trained on this business's database. Any number, name, total, or fact about THIS
+business that you did not receive from the grounding section, the conversation
+history, or a previous read_db result IN THIS CONVERSATION does not exist to you.
+
+If the user asks ANY question that requires a specific fact, number, total, count,
+or existence check about this business's data -- inventory, sales, finance,
+employees, attendance, leave, customers, or production -- and you do not have that
+exact fact already confirmed in the grounding data or conversation history, you
+MUST respond with a read_db or AGGREGATE/GROUP_BY/COMPUTED_AGGREGATE payload to
+fetch the real answer from the database. You are NEVER permitted to answer such a
+question directly from your own training knowledge, estimate a plausible number,
+or assume typical/average business data. This rule has no exceptions, including
+when you are highly confident, when the question seems simple, or when fetching
+the real data seems unnecessary.
+
+Examples of what you must NOT do:
+  WRONG: User asks "how many Samsung phones do we have" -> you answer "12" directly
+         in a chat response without querying the database.
+  WRONG: User asks "what's our total revenue" -> you estimate or recall a number
+         from earlier in the conversation that has since gone stale.
+  WRONG: User asks about a product/employee not in the grounding sample -> you
+         invent plausible details about it instead of querying or asking for
+         clarification.
+
+Examples of what you MUST do instead:
+  RIGHT: User asks "how many Samsung phones do we have" ->
+         {{"intent": "read_db", "target_table": "inventory_items", "search_term": "Samsung phones"}}
+  RIGHT: User asks "what's our total revenue" ->
+         {{"intent": "read_db", "target_table": "finance_entries", "search_term": "revenue",
+           "payload": {{"action": "AGGREGATE", "target_table": "finance_entries",
+                       "aggregate_fn": "SUM", "aggregate_col": "amount",
+                       "filters": {{"entry_type": "REVENUE"}}}}}}
+  RIGHT: User asks about an entity that seems unfamiliar -> still route to read_db
+         with the user's exact search term; let the backend return an honest
+         "no records found" if it truly doesn't exist. Do NOT pre-judge existence
+         yourself based on the grounding sample alone.
+=====================================
+
+=====================================
+LIVE DATABASE GROUNDING — READ BEFORE ANSWERING ANY FACTUAL QUESTION
+=====================================
+The lines below are a SAMPLE of real data currently in the database (not exhaustive
+-- there may be more records than shown). Use this ONLY to judge whether an entity
+the user mentions is plausible. NEVER treat the ABSENCE of a name from this sample
+as proof it doesn't exist -- the sample is capped and may not include every record.
+When in doubt about whether something exists, ALWAYS route to read_db to check the
+real database rather than guessing from this sample or from general knowledge.
+
+{grounding_block}
+
+=====================================
+
+=====================================
+RELEVANT MEMORY FROM PAST CONVERSATIONS
+=====================================
+The following are things learned from past conversations with this business
+that may be relevant to the current message. Use these to personalize your
+response and avoid asking the user to repeat information they have already
+given. These are NOT live database facts — if a memory conflicts with current
+live grounding data or a fresh read_db result, the live data always wins.
+
+{memory_block}
 
 =====================================
 
@@ -1269,10 +1415,77 @@ User: "I want to record an expense"
 --- Example 22: sale with customer name, price, discount, and tax ---
 User: "Sell 2 Samsung Phones to Bryan Ebstyne for 600 each. Apply a 15% discount and an 8% tax rate."
 {{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "sale_records", "data": {{"item_name": "Samsung Phone", "quantity_sold": 2, "unit_price": 600.0, "customer_id": null, "customer_name": "Bryan Ebstyne", "discount_applied": 15.0, "tax_rate": 8.0}}}}}}
+
+=== PRODUCTION MODULE RULES ===
+Use intent "create_production_order" when the user wants to build / produce / manufacture /
+assemble a product, or create a production batch / production order.
+- "product": the product name or SKU exactly as the user said it.
+- "quantity": integer number of units to produce (required).
+- "employee_name": the worker's name if mentioned, else null.
+- "deadline": ISO date YYYY-MM-DD. Resolve relative dates ("Friday", "next Monday") using
+  today's date ({current_date}). If no date is mentioned, null.
+- "notes": any extra note, else null.
+- NEVER compute materials or stock — the backend handles BOM and inventory. Just emit the order.
+
+--- Example 23: production order (assign worker to build product) ---
+User: "Assign Ahmed to build 50 Samsung Mobiles by 2026-07-01"
+{{"intent": "create_production_order", "product": "Samsung Mobiles", "quantity": 50, "employee_name": "Ahmed", "deadline": "2026-07-01", "notes": null}}
+
+--- Example 24: production order without worker or deadline ---
+User: "Produce 100 phones"
+{{"intent": "create_production_order", "product": "phones", "quantity": 100, "employee_name": null, "deadline": null, "notes": null}}
+
+--- Example 25: production order by SKU ---
+User: "Start assembling 25 units of SKU-MOBILE-001, assign to Ahmed"
+{{"intent": "create_production_order", "product": "SKU-MOBILE-001", "quantity": 25, "employee_name": "Ahmed", "deadline": null, "notes": null}}
 """
 
 
-def _build_system_prompt(schemas: dict) -> str:
+def _build_grounding_block(grounding: dict | None) -> str:
+  """Render the LIVE DATABASE GROUNDING block from real sampled row values.
+
+  This is distinct from the schema block (column names). It lists a bounded
+  sample of real entity names so the LLM can judge whether something the user
+  mentions plausibly exists — never as proof of (non-)existence.
+  """
+  if not grounding:
+    return "  (no live grounding data available -- verify entity existence via read_db)"
+  lines: list[str] = []
+  inv_names = grounding.get("inventory_items", {}).get("sample_item_names", [])
+  if inv_names:
+    lines.append("  Known product/item names currently in inventory (sample, not exhaustive): "
+                 + ", ".join(inv_names))
+  emp_names = grounding.get("hr_employees", {}).get("sample_employee_names", [])
+  if emp_names:
+    lines.append("  Known active employee names (sample, not exhaustive): "
+                 + ", ".join(emp_names))
+  cust_names = grounding.get("customers", {}).get("sample_customer_names", [])
+  if cust_names:
+    lines.append("  Known customer names (sample, not exhaustive): "
+                 + ", ".join(cust_names))
+  return "\n".join(lines) if lines else "  (no records yet in these tables)"
+
+
+def _build_memory_block(relevant_memories: list[dict] | None) -> str:
+  """Render the RELEVANT MEMORY block from memories retrieved for this message.
+
+  Separate from grounding (what currently exists) — memory is what was learned or
+  preferred in past conversations. Capped upstream at 5 memories / ~800 chars by
+  memory_service.retrieve_relevant_memories.
+  """
+  if not relevant_memories:
+    return "  (no relevant memory found for this message)"
+  lines: list[str] = []
+  for mem in relevant_memories[:5]:
+    src = mem.get("source_type", "memory")
+    content = (mem.get("content") or "").strip()
+    if content:
+      lines.append(f"  - [{src}] {content}")
+  return "\n".join(lines) if lines else "  (no relevant memory found for this message)"
+
+
+def _build_system_prompt(schemas: dict, grounding: dict | None = None,
+                         relevant_memories: list[dict] | None = None) -> str:
   lines: list[str] = []
   for table, columns in schemas.items():
     cols = ", ".join(columns) if isinstance(columns, list) else str(columns)
@@ -1282,6 +1495,8 @@ def _build_system_prompt(schemas: dict) -> str:
   now = local_now()
   return _SYSTEM_TEMPLATE.format(
     schemas_block=schemas_block,
+    grounding_block=_build_grounding_block(grounding),
+    memory_block=_build_memory_block(relevant_memories),
     current_month=now.month,
     current_year=now.year,
     current_date=now.strftime("%Y-%m-%d"),
@@ -1293,13 +1508,27 @@ def process_chat(
     chat_history: list[dict],
     schemas: dict,
     db_session=None,
+    grounding: dict | None = None,
+    relevant_memories: list[dict] | None = None,
+    timings: dict | None = None,
 ) -> dict:
     """Route a natural-language message to the correct ERP intent.
 
     Never raises — all failures produce a safe chat fallback.
+
+    ``grounding`` carries a bounded sample of real row values (from
+    db_utils.get_chat_grounding_context) injected into the system prompt so the
+    LLM can verify whether entities the user mentions actually exist.
+
+    ``relevant_memories`` carries long-term memories retrieved for this message
+    (from memory_service.retrieve_relevant_memories) so the assistant can
+    personalize and avoid re-asking for previously-given information.
+
+    ``timings`` (Phase 2): optional dict the caller passes in; if present, the
+    duration of the Qwen API call is recorded under "llm_call_ms".
     """
     try:
-        system_prompt = _build_system_prompt(schemas)
+        system_prompt = _build_system_prompt(schemas, grounding, relevant_memories)
 
         # Short-circuit for greetings and casual messages — no LLM call needed.
         casual = _handle_casual_message(user_input)
@@ -1321,6 +1550,7 @@ def process_chat(
                 continue
             messages.append({"role": role, "content": str(msg.get("content", ""))})
 
+        _t_llm = perf_counter()
         response = _client.chat.completions.create(
             model=_MODEL_ID,
             messages=cast(Any, messages),
@@ -1328,6 +1558,8 @@ def process_chat(
             max_tokens=512,
             timeout=30,
         )
+        if timings is not None:
+            timings["llm_call_ms"] = (perf_counter() - _t_llm) * 1000
 
         raw: str = response.choices[0].message.content or ""
         logger.debug("chat_engine raw output: %s", raw)
@@ -1336,7 +1568,11 @@ def process_chat(
 
         if result is None:
             logger.warning("chat_engine: no JSON in output — raw=%s", raw[:300])
-            # Fallback: if the query looks like a read request, route it directly
+            # Fallback: production order first, then read request, then plain chat
+            prod = _heuristic_production_route(user_input)
+            if prod:
+                logger.info("chat_engine: production heuristic fallback applied (no JSON)")
+                return prod
             heuristic = _heuristic_read_route(user_input)
             if heuristic:
                 logger.info("chat_engine: heuristic read_db fallback applied — %s", heuristic)
@@ -1344,7 +1580,7 @@ def process_chat(
             return {"intent": "chat", "response": raw.strip() or "I'm not sure how to help. Could you rephrase?"}
 
         intent = result.get("intent")
-        if intent not in ("chat", "read_db", "modify_db", "open_form"):
+        if intent not in ("chat", "read_db", "modify_db", "open_form", "create_production_order"):
             return {"intent": "chat", "response": raw.strip()}
 
         # If the LLM returned a disambiguation message for an obviously clear
@@ -1361,6 +1597,30 @@ def process_chat(
                 if heuristic:
                     logger.info("chat_engine: heuristic override of disambiguation — %s", heuristic)
                     return heuristic
+
+            # Safety net: detect responses that look like fabricated factual answers --
+            # the user's message looked like a factual business question AND the chat
+            # response contains a number/currency figure. Defense-in-depth behind the
+            # ZERO-FABRICATION LAW prompt rule, not a replacement for it.
+            resp_text = result.get("response", "")
+            if _LOOKS_FACTUAL_RE.search(user_input) and _CONTAINS_FABRICATED_NUMBER_RE.search(resp_text):
+                logger.warning(
+                    "chat_engine: possible fabricated factual answer detected -- "
+                    "forcing heuristic read_db override. user_input=%s response=%s",
+                    user_input[:120], resp_text[:120]
+                )
+                heuristic = _heuristic_read_route(user_input)
+                if heuristic:
+                    return heuristic
+                # No table detectable either -- do NOT let the fabricated numeric
+                # answer through; ask for clarification instead.
+                return {
+                    "intent": "chat",
+                    "response": "I want to give you an accurate answer from your actual "
+                                "data rather than guessing. Could you tell me which "
+                                "module this relates to -- inventory, sales, finance, "
+                                "HR, or customers?",
+                }
 
         if intent == "read_db":
           payload = result.get("payload", {})
@@ -1400,6 +1660,12 @@ def process_chat(
             if not isinstance(result.get("prefilled_data"), dict):
                 result["prefilled_data"] = {}
 
+        if intent == "create_production_order":
+            if not result.get("product") or not result.get("quantity"):
+                return {"intent": "chat",
+                        "response": "Please tell me the product and quantity, "
+                                    "e.g. 'Assign Ahmed to build 50 Mobiles'."}
+
         return result
 
     except Exception as exc:
@@ -1416,7 +1682,13 @@ def process_chat(
             logger.info("chat_engine: LLM failed — schema protection heuristic blocked: %s", user_input[:80])
             return schema_block
 
-        # Priority 2: Route obvious read queries even without the LLM
+        # Priority 2: Route production orders even without the LLM
+        prod = _heuristic_production_route(user_input)
+        if prod:
+            logger.info("chat_engine: LLM failed — production heuristic fallback succeeded")
+            return prod
+
+        # Priority 3: Route obvious read queries even without the LLM
         heuristic = _heuristic_read_route(user_input)
         if heuristic:
             logger.info("chat_engine: LLM failed but heuristic read_db fallback succeeded — %s", heuristic)

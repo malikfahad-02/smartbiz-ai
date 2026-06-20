@@ -6,6 +6,7 @@
  */
 
 import { useState } from 'react';
+import { authHeaders } from '@/services/api';
 import { HiOutlineXMark, HiOutlineCheck } from 'react-icons/hi2';
 import toast from 'react-hot-toast';
 
@@ -229,7 +230,7 @@ export default function FormTriggerModal({ form, prefilledData = {}, onClose }) 
       };
       const res = await fetch('http://localhost:8000/api/execute-action', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),
       });
       const result = await res.json();

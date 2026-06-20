@@ -9,6 +9,8 @@ import ReceiptsPage from '@/pages/Receipts/ReceiptsPage';
 import ChatPage from '@/pages/Chat/ChatPage';
 import ModulePage from '@/pages/Modules/ModulePage';
 import AttendancePage from '@/pages/Modules/AttendancePage';
+import ProductionPage from '@/pages/Modules/ProductionPage';
+import RawMaterialsPage from '@/pages/Modules/RawMaterialsPage';
 import AIDashboardPage from '@/pages/AIDashboard/AIDashboardPage';
 import ErrorBoundary from '@/components/UI/ErrorBoundary';
 import './App.css';
@@ -58,6 +60,8 @@ export default function App() {
           <Route path="/finance" element={<ModulePage />} />
           <Route path="/hr" element={<ModulePage />} />
           <Route path="/attendance" element={<AttendancePage />} />
+          <Route path="/production" element={<ProductionPage />} />
+          <Route path="/raw-materials" element={<RawMaterialsPage />} />
           <Route path="/customers" element={<ModulePage />} />
           <Route path="/ai-dashboard" element={<AIDashboardPage />} />
         </Route>

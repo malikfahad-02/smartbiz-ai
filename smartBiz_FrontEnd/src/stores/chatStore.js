@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { sendChat, confirmAction, getEmployeeById, updateEmployeeById } from '@/services/api';
+import { sendChat, confirmAction, getEmployeeById, updateEmployeeById, authHeaders } from '@/services/api';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
 
@@ -29,12 +29,12 @@ const useChatStore = create((set, get) => ({
     try {
       const res = await fetch(`${API_BASE}/api/reports/generate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(tableData),
       });
       const result = await res.json();
       if (result.pdf_url) {
-        const fileRes = await fetch(`${API_BASE}${result.pdf_url}`);
+        const fileRes = await fetch(`${API_BASE}${result.pdf_url}`, { headers: authHeaders() });
         const blob = await fileRes.blob();
         const blobUrl = window.URL.createObjectURL(blob);
         const link = document.createElement('a');
@@ -138,6 +138,29 @@ const useChatStore = create((set, get) => ({
       const data = result.data;
       // DEBUG: log what the API returns — remove once confirmed working
       console.log('[chat] intent:', data?.intent, '| table_data:', data?.table_data ? '✓' : '✗ null/undefined');
+
+      // ── HITL confirmation: ANY response carrying a non-null pending_action ──
+      // Generic by design (production orders today, future intents tomorrow) —
+      // we key off pending_action presence, not a hardcoded intent string, so a
+      // new pending_action intent never silently falls through to plain chat again.
+      if (data?.pending_action) {
+        const pa = data.pending_action;
+        const assistantMsg = {
+          id: `assistant-${Date.now()}`,
+          role: 'assistant',
+          content: pa.preview_text || data.response || 'Please review and confirm below.',
+          timestamp: new Date().toISOString(),
+          intent: data.intent || 'pending_action',
+          pendingActionData: pa,
+          proactive_alerts: [],
+        };
+        set((state) => ({
+          messages: [...state.messages, assistantMsg],
+          isTyping: false,
+          pendingAction: pa,
+        }));
+        return;
+      }
       //    chat response (happens when LLM outputs JSON but extraction failed),
       //    re-parse and reroute to the modify_db branch.
       if (data.intent !== 'modify_db' && typeof data.response === 'string') {
@@ -274,7 +297,10 @@ const useChatStore = create((set, get) => ({
 
     try {
       const result = await confirmAction(payloadToSend);
-      const success = result.success && result.data && result.data.ok;
+      // Generic success check: standard actions return data.ok; the production
+      // batch action returns data.success. Accept either so every action_type
+      // routes through this one confirm path.
+      const success = result.success && result.data && (result.data.ok || result.data.success);
 
       // Instantly notify all UI components (e.g. notification bell) that a
       // DB write succeeded — removes up to 60 s of polling lag.

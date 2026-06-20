@@ -14,6 +14,8 @@ streamlit>=1.28.0
 # Database
 psycopg2-binary>=2.9.0
 sqlmodel>=0.0.14
+# pgvector — VECTOR column type + psycopg2 adapter for the chat_memories memory layer
+pgvector>=0.2.5
 # LangChain and LLM
 langchain>=0.0.350
 langchain-openai>=0.1.0
@@ -30,6 +32,7 @@ pandas>=2.0.0
 rapidfuzz>=3.9.0
 python-dotenv>=1.0.0
 bcrypt>=4.0.0
+python-jose[cryptography]>=3.3.0
 reportlab>=4.0.0
 scikit-image>=0.22.0
 scikit-learn>=1.3.0
