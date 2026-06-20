@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom';
 import { HiOutlineBell, HiOutlineBars3, HiOutlineXMark, HiOutlineExclamationTriangle } from 'react-icons/hi2';
 import { Bell, CheckCircle, CalendarDays, Package } from 'lucide-react';
 import useAuthStore from '@/stores/authStore';
+import { authHeaders } from '@/services/api';
 import SettingsSidebar from '../SettingsSidebar';
 import './TopBar.css';
 
@@ -33,7 +34,7 @@ export default function TopBar({ onMenuClick }) {
   // the databaseUpdated event listener.
   const fetchAlerts = async () => {
     try {
-      const res = await fetch('http://localhost:8000/api/inventory/alerts');
+      const res = await fetch('http://localhost:8000/api/inventory/alerts', { headers: authHeaders() });
       const data = await res.json();
       // unified schema: [{ type, message, severity }]
       setAlerts(Array.isArray(data.alerts) ? data.alerts : []);

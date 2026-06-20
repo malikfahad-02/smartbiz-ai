@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 import Badge from '@/components/UI/Badge';
 import Button from '@/components/UI/Button';
 import { HiOutlineCheck, HiOutlineXMark } from 'react-icons/hi2';
+import { authHeaders } from '@/services/api';
 import './ChatMessage.css';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
@@ -291,7 +292,7 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
   // Fetch customer list only for sales
   useEffect(() => {
     if (!isSale) return;
-    fetch(`${API_BASE}/api/customers`)
+    fetch(`${API_BASE}/api/customers`, { headers: authHeaders() })
       .then((r) => r.json())
       .then((data) => setCustomers(Array.isArray(data) ? data : []))
       .catch((err) => console.warn('[SingleItemForm] customers fetch failed:', err));
@@ -343,7 +344,7 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
       try {
         const res = await fetch(`${API_BASE}/api/execute-action`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ payload: enriched }),
         });
         if (!res.ok) {
@@ -513,10 +514,26 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
             Sale confirmed! Your invoice is ready.
           </p>
           <a
-            href={pdfUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            download
+            href={`${API_BASE}${pdfUrl}`}
+            onClick={async (e) => {
+              // Protected endpoint — download as an authenticated blob.
+              e.preventDefault();
+              try {
+                const r = await fetch(`${API_BASE}${pdfUrl}`, { headers: authHeaders() });
+                if (!r.ok) throw new Error(`Download failed: ${r.status}`);
+                const blob = await r.blob();
+                const blobUrl = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = blobUrl;
+                a.download = pdfUrl.split('/').pop() || 'invoice.pdf';
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                window.URL.revokeObjectURL(blobUrl);
+              } catch (err) {
+                console.error('[ChatMessage] invoice download error:', err);
+              }
+            }}
             style={{ display: 'inline-block', padding: '9px 20px', background: 'linear-gradient(90deg,#10b981,#059669)', color: '#fff', borderRadius: '8px', fontWeight: 700, textDecoration: 'none', fontSize: '0.88rem' }}
           >
             Download Invoice PDF
@@ -752,7 +769,7 @@ function InlineFormCard({ form, prefilledData = {} }) {
     try {
       const res = await fetch(`${API_BASE}/api/execute-action`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           payload: {
             action: config.action,
@@ -827,6 +844,71 @@ const saleSelectStyle = {
   border: '1.5px solid rgba(255,255,255,0.12)', fontSize: '0.95rem', boxSizing: 'border-box',
   background: '#1a2235', color: '#ffffff',
 };
+
+// ─── Generic pending-action card ─────────────────────────────────────────────
+// Renders confirm/discard for any response that carries a `pending_action`
+// (currently production orders, action_type === "create_production_batch").
+// The full preview text is already shown in the message bubble above; this card
+// adds a labelled header + the Confirm/Discard buttons. onConfirm receives the
+// WHOLE pending_action object so the backend can read its action_type.
+function prettyActionType(actionType) {
+  if (!actionType) return 'Pending Action';
+  return actionType
+    .split('_')
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function GenericPendingCard({ pending, onConfirm, onDiscard }) {
+  const [submitting, setSubmitting] = useState(false);
+  const p = pending?.payload || {};
+
+  const handleConfirm = async () => {
+    setSubmitting(true);
+    try {
+      await onConfirm(pending); // send the whole pending_action (carries action_type)
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // A few key fields, shown only if present, so the card is self-explanatory.
+  const summary = [
+    p.product_name && ['Product', p.product_name],
+    p.quantity_to_produce != null && ['Quantity', `${p.quantity_to_produce} units`],
+    p.assigned_to_name && ['Assigned to', p.assigned_to_name],
+    p.deadline && ['Deadline', String(p.deadline).slice(0, 10)],
+  ].filter(Boolean);
+
+  return (
+    <div className="chat-action-card">
+      <div className="chat-action-header">
+        <Badge variant="amber">Pending Action</Badge>
+        <span className="chat-action-table">{prettyActionType(pending?.action_type)}</span>
+      </div>
+
+      {summary.length > 0 && (
+        <div style={{ marginBottom: '14px', display: 'grid', gap: '8px' }}>
+          {summary.map(([label, value]) => (
+            <div key={label} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.86rem' }}>
+              <span style={{ color: 'rgba(255,255,255,0.45)', fontWeight: 600 }}>{label}</span>
+              <span style={{ color: '#f1f5f9', fontWeight: 600 }}>{value}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="chat-action-buttons">
+        <Button variant="success" size="sm" icon={HiOutlineCheck} onClick={handleConfirm} disabled={submitting}>
+          {submitting ? 'Creating…' : 'Confirm'}
+        </Button>
+        <Button variant="danger" size="sm" icon={HiOutlineXMark} onClick={onDiscard} disabled={submitting}>
+          Discard
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 // ─── Main ChatMessage component ───────────────────────────────────────────────
 export default function ChatMessage({ message, pendingAction, onConfirm, onDiscard, onClose, onDownloadPdf, pdfLoading, onOpenForm }) {
@@ -926,7 +1008,26 @@ export default function ChatMessage({ message, pendingAction, onConfirm, onDisca
           <div style={{ marginTop: '4px' }}>
             <a
               href={`${API_BASE}${message.file_url}`}
-              download
+              onClick={async (e) => {
+                // Protected endpoint — fetch with the bearer token and download
+                // as a blob (a plain href cannot send the Authorization header).
+                e.preventDefault();
+                try {
+                  const r = await fetch(`${API_BASE}${message.file_url}`, { headers: authHeaders() });
+                  if (!r.ok) throw new Error(`Download failed: ${r.status}`);
+                  const blob = await r.blob();
+                  const blobUrl = window.URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = blobUrl;
+                  a.download = message.file_url.split('/').pop() || 'report.pdf';
+                  document.body.appendChild(a);
+                  a.click();
+                  document.body.removeChild(a);
+                  window.URL.revokeObjectURL(blobUrl);
+                } catch (err) {
+                  console.error('[ChatMessage] PDF download error:', err);
+                }
+              }}
               style={{
                 display: 'inline-block',
                 padding: '7px 16px',
@@ -948,6 +1049,12 @@ export default function ChatMessage({ message, pendingAction, onConfirm, onDisca
           isBatchOCR
             ? <BatchReceiptForm payload={message.payload} onConfirm={onConfirm} onDiscard={onDiscard} />
             : <SingleItemForm payload={message.payload} onConfirm={onConfirm} onDiscard={onDiscard} onClose={onClose} />
+        )}
+
+        {/* Generic pending-action card — production orders and any future
+            pending_action intent (preview text is shown in the bubble above). */}
+        {!isUser && message.pendingActionData && pendingAction && (
+          <GenericPendingCard pending={message.pendingActionData} onConfirm={onConfirm} onDiscard={onDiscard} />
         )}
 
         {/* Inline form card — renders fields directly in chat */}
@@ -1059,7 +1166,7 @@ function DataTable({ tableData, fileUrl }) {
         // includes every field including Sale Id, Item Id, Tax Rate, Discount Applied
         const res = await fetch(`${API_BASE}/api/reports/generate`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             title: formatted.title || 'Report',
             columns: formatted.columns,
@@ -1072,7 +1179,7 @@ function DataTable({ tableData, fileUrl }) {
         url = result.pdf_url;
       }
       // Stream the file as a blob download
-      const fileRes = await fetch(`${API_BASE}${url}`);
+      const fileRes = await fetch(`${API_BASE}${url}`, { headers: authHeaders() });
       if (!fileRes.ok) throw new Error(`PDF fetch failed: ${fileRes.status}`);
       const blob = await fileRes.blob();
       const blobUrl = window.URL.createObjectURL(blob);

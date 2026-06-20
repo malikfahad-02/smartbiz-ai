@@ -23,9 +23,17 @@ import pandas as pd
 from tabulate import tabulate as _tabulate
 from sqlalchemy import func, inspect, text
 from sqlalchemy.engine import Engine
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
-from database_agent import AttendanceLog, FinanceEntry, HREmployee, LeaveRequest
+from database_agent import (
+    AttendanceLog,
+    Customer,
+    FinanceEntry,
+    HREmployee,
+    InventoryItem,
+    LeaveRequest,
+    get_session,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,12 +44,15 @@ logger = logging.getLogger(__name__)
 ALLOWED_TABLES: set[str] = {
     "sale_records",
     "inventory_items",
+    "raw_materials",
     "finance_entries",
     "hr_employees",
     "attendance_logs",
     "leave_requests",
     "customers",
     "users",
+    "production_batches",
+    "bom_items",
 }
 
 # Columns that must never appear in read query output (security)
@@ -95,6 +106,7 @@ JOIN_MAP: dict[str, dict[str, Any]] = {
 # Which date column each table uses (fully qualified for joined queries).
 DATE_COLUMN_MAP: dict[str, str] = {
     "sale_records":    "sale_records.sale_date",
+    "raw_materials":   "raw_materials.created_at",
     "finance_entries": "finance_entries.entry_date",
     "hr_employees":    "hr_employees.joining_date",
     "attendance_logs": "attendance_logs.date",
@@ -107,6 +119,7 @@ DATE_COLUMN_MAP: dict[str, str] = {
 SEARCH_COLUMN_MAP: dict[str, str] = {
     "hr_employees":    "hr_employees.full_name",
     "inventory_items": "inventory_items.item_name",
+    "raw_materials":   "raw_materials.item_name",
     "sale_records":    "sale_records.item_name",   # direct column — no JOIN
     "finance_entries": "finance_entries.description",
     "attendance_logs": "hr_employees.full_name",
@@ -114,6 +127,120 @@ SEARCH_COLUMN_MAP: dict[str, str] = {
     "customers":       "customers.full_name",
     "users":           "users.name",
 }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Chat grounding (live data injected into the LLM routing prompt)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Static column lists per table — the single source of truth for the "schema"
+# half of the chat grounding. Cheap and constant, so they never hit the DB.
+_GROUNDING_COLUMNS: dict[str, list[str]] = {
+    "inventory_items": ["item_name", "sku", "quantity", "unit_cost", "reorder_level", "batch_number", "expiry_date"],
+    "sale_records": ["item_name", "customer_name", "quantity_sold", "sale_price", "sale_date"],
+    "finance_entries": ["entry_type", "amount", "category", "expense_category", "description", "entry_date", "created_at"],
+    "hr_employees": ["full_name", "department", "salary", "base_salary", "is_active", "joining_date"],
+    "attendance_logs": ["employee_id", "date", "status", "created_at"],
+    "leave_requests": ["employee_id", "start_date", "end_date", "reason", "is_paid_leave", "status", "created_at"],
+    "customers": ["full_name", "email", "phone", "address", "company_name", "created_at"],
+    "production_batches": ["batch_id", "product_sku", "product_name", "quantity_to_produce",
+                           "assigned_to_name", "deadline", "status", "notes", "created_at"],
+    "bom_items": ["finished_product_sku", "raw_material_sku", "quantity_per_unit"],
+}
+
+# Per-sample cap — keeps the prompt bounded in tokens. Do not raise without reason.
+_GROUNDING_SAMPLE_LIMIT = 40
+
+# The three name-grounding tables and the result key each sample populates.
+_GROUNDING_SAMPLE_KEY: dict[str, str] = {
+    "inventory_items": "sample_item_names",
+    "hr_employees": "sample_employee_names",
+    "customers": "sample_customer_names",
+}
+
+
+def _grounding_sample_stmt(table_name: str):
+    """Return the SELECT statement that samples distinct identifying names for one
+    grounding table, or None if the table isn't name-grounded.
+
+    Uses GROUP BY + MAX(created_at) rather than DISTINCT + ORDER BY created_at,
+    because Postgres rejects a SELECT DISTINCT whose ORDER BY column isn't selected.
+    """
+    if table_name == "inventory_items":
+        return (
+            select(InventoryItem.item_name)
+            .group_by(col(InventoryItem.item_name))  # type: ignore[arg-type]
+            .order_by(func.max(InventoryItem.created_at).desc())
+            .limit(_GROUNDING_SAMPLE_LIMIT)
+        )
+    if table_name == "hr_employees":
+        return (
+            select(HREmployee.full_name)
+            .where(HREmployee.is_active == True)  # noqa: E712
+            .distinct()
+            .order_by(col(HREmployee.full_name))  # type: ignore[arg-type]
+            .limit(_GROUNDING_SAMPLE_LIMIT)
+        )
+    if table_name == "customers":
+        return (
+            select(Customer.full_name)
+            .group_by(col(Customer.full_name))  # type: ignore[arg-type]
+            .order_by(func.max(Customer.created_at).desc())
+            .limit(_GROUNDING_SAMPLE_LIMIT)
+        )
+    return None
+
+
+def get_table_grounding_sample(table_name: str) -> list:
+    """Live sample of distinct identifying names for ONE grounding table.
+
+    Opens its OWN short-lived session with a 500ms statement timeout (isolated, so a
+    timeout can't leak elsewhere) and returns [] on any failure — never raises. This
+    is the cheap, single-table primitive reused by both get_chat_grounding_context()
+    (full build) and live_cache.refresh_cache_table() (per-write refresh).
+    """
+    stmt = _grounding_sample_stmt(table_name)
+    if stmt is None:
+        return []
+    try:
+        with get_session() as session:
+            try:
+                session.exec(text("SET LOCAL statement_timeout = '500ms'"))  # type: ignore[call-overload]
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("could not set statement_timeout for grounding sample: %s", exc)
+            rows = session.exec(stmt).all()
+            return [r for r in rows if r]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("grounding sample for %s failed (returning []): %s", table_name, exc)
+        return []
+
+
+def get_chat_grounding_context(db_session: Optional[Session] = None) -> dict:
+    """Live grounding data for the chat LLM prompt: column lists plus a bounded
+    sample of real distinct values for the columns most likely to be referenced
+    by name, so the LLM can judge whether an entity the user mentions exists.
+
+    Returns a dict keyed by table name; identifying tables also carry a sample
+    list (``sample_item_names`` / ``sample_employee_names`` / ``sample_customer_names``).
+
+    NEVER raises and NEVER blocks the chat pipeline: it opens its OWN short-lived
+    session (so a per-statement timeout can't leak into the request session, and it
+    works even when ``db_session`` is None), caps each query with a 500ms statement
+    timeout, and wraps every query in try/except returning an empty sample on any
+    failure (e.g. a table that doesn't exist yet). ``db_session`` is accepted for
+    signature compatibility but intentionally not used.
+
+    Future optimization (not implemented): cache the result with a short TTL
+    (~30s) since it runs on every chat message. The queries are simple indexed
+    ``SELECT DISTINCT ... LIMIT 40`` lookups, so the uncached version is fine for now.
+    """
+    # Columns-only baseline; samples are filled in best-effort below. Each sample
+    # query is isolated in get_table_grounding_sample() (own session, never raises),
+    # so one failing table can't affect the others or the columns baseline.
+    grounding: dict = {table: {"columns": list(cols)} for table, cols in _GROUNDING_COLUMNS.items()}
+    for table, sample_key in _GROUNDING_SAMPLE_KEY.items():
+        grounding[table][sample_key] = get_table_grounding_sample(table)
+    return grounding
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -222,6 +349,68 @@ def get_expiry_alerts(db_session: Session) -> list[dict]:
     except Exception as exc:
         logger.warning("get_expiry_alerts failed: %s", exc)
         return []
+
+
+def get_raw_material_alerts(db_session: Session) -> list[dict]:
+    """Low-stock + expiry alerts for raw_materials — mirrors the inventory alerts but
+    queries the RawMaterial table. Unified schema: [{"type", "message", "severity"}],
+    nearest-expiry/low-stock first. Never raises (returns [] on failure)."""
+    from database_agent import RawMaterial  # type: ignore[import]
+
+    alerts: list[dict] = []
+    # Low stock — total quantity per material at/under its reorder level.
+    try:
+        results = db_session.exec(
+            select(
+                RawMaterial.item_name,
+                func.sum(RawMaterial.quantity).label("total_qty"),
+                func.min(RawMaterial.reorder_level).label("reorder_level"),
+            )
+            .group_by(RawMaterial.item_name)
+            .having(func.sum(RawMaterial.quantity) <= func.min(RawMaterial.reorder_level))
+        ).all()
+        for item_name, total_qty_val, reorder_level_val in results:  # type: ignore[misc]
+            total_qty = int(total_qty_val)  # type: ignore[arg-type]
+            alerts.append({
+                "type": "low_stock",
+                "message": (
+                    f"{item_name}: only {total_qty} units remaining "
+                    f"(Reorder threshold: {int(reorder_level_val)})"
+                ),
+                "severity": "critical" if total_qty == 0 else "warning",
+            })
+    except Exception as exc:
+        logger.warning("get_raw_material_alerts (low stock) failed: %s", exc)
+
+    # Expiry — materials expiring within 7 days or already expired.
+    try:
+        today = date.today()
+        warning_threshold = today + timedelta(days=7)
+        batches = db_session.exec(
+            select(RawMaterial)
+            .where(RawMaterial.expiry_date.is_not(None))      # type: ignore[union-attr]
+            .where(RawMaterial.expiry_date <= warning_threshold)  # type: ignore[operator]
+            .where(RawMaterial.quantity > 0)
+            .order_by(RawMaterial.expiry_date)                # type: ignore[arg-type]
+        ).all()
+        for batch in batches:
+            if batch.expiry_date is None:
+                continue
+            days_left = (batch.expiry_date - today).days
+            batch_label = f" (Batch: {batch.batch_number})" if batch.batch_number else ""
+            if days_left < 0:
+                msg = (f"{batch.item_name}{batch_label} EXPIRED {abs(days_left)} day(s) ago. "
+                       f"{batch.quantity} units still in stock.")
+                severity = "critical"
+            else:
+                msg = (f"{batch.item_name}{batch_label} expires in {days_left} day(s). "
+                       f"{batch.quantity} units remaining.")
+                severity = "critical" if days_left <= 3 else "warning"
+            alerts.append({"type": "expiry", "message": msg, "severity": severity})
+    except Exception as exc:
+        logger.warning("get_raw_material_alerts (expiry) failed: %s", exc)
+
+    return alerts
 
 
 # ─────────────────────────────────────────────────────────────────────────────

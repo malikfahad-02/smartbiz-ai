@@ -27,6 +27,7 @@ from database_agent import (
     engine,
     get_session,
     InventoryItem,
+    RawMaterial,
     SaleRecord,
     FinanceEntry,
     HREmployee,
@@ -37,8 +38,27 @@ from database_agent import (
 
 logger = logging.getLogger(__name__)
 
+
+def _refresh_grounding_cache(table_name: str) -> None:
+    """Best-effort refresh of the live grounding cache after a COMMITTED write.
+
+    Only the three name-grounding tables matter (inventory_items, hr_employees,
+    customers); anything else is a no-op. Fully guarded — a cache-refresh failure
+    must NEVER roll back or fail the database write that already succeeded. The
+    import is local to avoid an import cycle (live_cache → db_utils → database_agent).
+    """
+    if table_name not in ("inventory_items", "hr_employees", "customers"):
+        return
+    try:
+        from live_cache import refresh_cache_table
+        refresh_cache_table(table_name)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("live_cache refresh after write to %s failed (ignored): %s", table_name, exc)
+
+
 _TABLE_MAP: Dict[str, type] = {
     "inventory_items": InventoryItem,
+    "raw_materials":   RawMaterial,
     "sale_records":    SaleRecord,
     "finance_entries": FinanceEntry,
     "hr_employees":    HREmployee,
@@ -47,11 +67,31 @@ _TABLE_MAP: Dict[str, type] = {
     "customers":       Customer,
 }
 
+# inventory_items and raw_materials share the same FIFO/upsert helpers; this maps a
+# target_table string to the right SQLModel so every helper can branch with one switch.
+# Defaults to InventoryItem so EVERY existing caller (which passes nothing) is unchanged.
+_INVENTORY_MODELS: Dict[str, type] = {
+    "inventory_items": InventoryItem,
+    "raw_materials":   RawMaterial,
+}
+
+
+def _inv_model(target_table: str = "inventory_items") -> type:
+    """Resolve an inventory-style target_table to its SQLModel (default InventoryItem)."""
+    return _INVENTORY_MODELS.get(target_table, InventoryItem)
+
 _COLUMN_TYPES: Dict[str, Dict[str, type]] = {
     "inventory_items": {
         "item_name": str, "sku": str, "quantity": int,
         "unit_cost": float, "reorder_level": int,
         "batch_number": str, "expiry_date": str,
+    },
+    "raw_materials": {
+        "item_name": str, "sku": str, "quantity": int,
+        "unit_cost": float, "reorder_level": int,
+        "batch_number": str, "expiry_date": str,
+        # raw-material-only fields
+        "supplier": str, "lead_time_days": int, "material_grade": str,
     },
     "sale_records": {
         "customer_name": str, "quantity_sold": int,
@@ -177,9 +217,13 @@ def _strip_plural(name: str) -> str:
     return name.strip()
 
 
-def _fuzzy_find_inventory_batches(item_name: str, db_session: Session) -> list:
-    """Find in-stock InventoryItem batches for *item_name* using a 3-pass
-    fuzzy search so that plural/casing variations never cause a false miss.
+def _fuzzy_find_inventory_batches(item_name: str, db_session: Session,
+                                  target_table: str = "inventory_items") -> list:
+    """Find in-stock batches for *item_name* using a 3-pass fuzzy search so that
+    plural/casing variations never cause a false miss.
+
+    target_table selects which stock table to search: "inventory_items" (default,
+    finished goods) or "raw_materials". Default keeps every existing caller unchanged.
 
     Pass 1 — exact case-insensitive ILIKE (e.g. "Samsung Phones" → ilike)
     Pass 2 — plural-stripped ILIKE       (e.g. "Samsung Phone")
@@ -190,20 +234,22 @@ def _fuzzy_find_inventory_batches(item_name: str, db_session: Session) -> list:
 
     Returns the matched batch list (may be empty if all passes fail).
     """
+    Model = _inv_model(target_table)
+
     # Guarantee a fresh read — discard any objects cached from earlier in this session.
     db_session.expire_all()
 
     _order = (
-        nulls_last(asc(col(InventoryItem.expiry_date))),  # earliest expiry first; NULLs last
-        asc(col(InventoryItem.created_at)),               # FIFO fallback
-        asc(col(InventoryItem.item_id)),                  # final tiebreaker
+        nulls_last(asc(col(Model.expiry_date))),  # earliest expiry first; NULLs last
+        asc(col(Model.created_at)),               # FIFO fallback
+        asc(col(Model.item_id)),                  # final tiebreaker
     )
 
     def _run(pattern: str) -> list:
         return list(db_session.exec(
-            select(InventoryItem)
-            .where(col(InventoryItem.item_name).ilike(pattern))
-            .where(InventoryItem.quantity > 0)
+            select(Model)
+            .where(col(Model.item_name).ilike(pattern))
+            .where(Model.quantity > 0)
             .order_by(*_order)
         ).all())
 
@@ -228,10 +274,15 @@ def _fuzzy_find_inventory_batches(item_name: str, db_session: Session) -> list:
 # ---------------------------------------------------------------------------
 # FIFO inventory deduction — spans multiple batches
 # ---------------------------------------------------------------------------
-def _deduct_inventory_fifo(item_name: str, quantity_to_deduct: int, db_session: Session) -> dict:
+def _deduct_inventory_fifo(item_name: str, quantity_to_deduct: int, db_session: Session,
+                           target_table: str = "inventory_items") -> dict:
     """Deduct *quantity_to_deduct* units of *item_name* across all batches using
     FIFO order: earliest expiry_date first (NULLs last), then oldest by created_at,
     finally by item_id as a tiebreaker.
+
+    target_table selects the stock table: "inventory_items" (default) or
+    "raw_materials". Production's FINISHED automation passes "raw_materials"; sales
+    and every other existing caller use the default and are unchanged.
 
     Delegates item lookup to ``_fuzzy_find_inventory_batches`` which handles
     plural/casing variations and forces a fresh DB read via ``expire_all()``.
@@ -239,7 +290,7 @@ def _deduct_inventory_fifo(item_name: str, quantity_to_deduct: int, db_session: 
     Does NOT commit — the caller is responsible for the transaction boundary.
     Returns {"success": bool, "fifo_deductions": list | None, "error": str | None}.
     """
-    batches = _fuzzy_find_inventory_batches(item_name, db_session)
+    batches = _fuzzy_find_inventory_batches(item_name, db_session, target_table)
 
     if not batches:
         return {
@@ -373,14 +424,21 @@ def execute_sale_cascade(data: dict, session: Session) -> dict:
 # ---------------------------------------------------------------------------
 # Objective 3 â€” Inventory upsert (no duplicate items)
 # ---------------------------------------------------------------------------
-def execute_inventory_upsert(data: dict, session: Session) -> dict:
-    """Insert or update inventory. Returns {"ok": bool, "message": str, "is_update": bool}."""
+def execute_inventory_upsert(data: dict, session: Session,
+                             target_table: str = "inventory_items") -> dict:
+    """Insert or update stock. Returns {"ok": bool, "message": str, "is_update": bool}.
+
+    target_table selects the table: "inventory_items" (default, finished goods) or
+    "raw_materials". Default keeps every existing caller unchanged. Raw-material-only
+    fields (supplier / lead_time_days / material_grade) are written when present.
+    """
+    Model = _inv_model(target_table)
     item_name = data.get("item_name", "")
     if not item_name:
         return {"ok": False, "message": "item_name is required for inventory insert."}
 
     # Check existence by item_name (case-insensitive)
-    stmt = select(InventoryItem).where(func.lower(InventoryItem.item_name) == item_name.strip().lower())
+    stmt = select(Model).where(func.lower(Model.item_name) == item_name.strip().lower())
     existing = session.exec(stmt).first()
 
     new_qty = int(data.get("quantity", 0) or 0)
@@ -415,7 +473,7 @@ def execute_inventory_upsert(data: dict, session: Session) -> dict:
 
         # Explicit constructor — never **data unpacking so these fields can't
         # be silently dropped by a missing key.
-        record = InventoryItem(
+        fields = dict(
             item_name     = item_name,
             sku           = data.get("sku") or _auto_sku(item_name),
             quantity      = new_qty,
@@ -424,24 +482,42 @@ def execute_inventory_upsert(data: dict, session: Session) -> dict:
             batch_number  = batch_number,
             expiry_date   = expiry_date,
         )
+        # Raw-material-only fields (default null; full detail editable later in the UI).
+        if target_table == "raw_materials":
+            if data.get("supplier") is not None:
+                fields["supplier"] = data["supplier"]
+            if data.get("lead_time_days") is not None:
+                fields["lead_time_days"] = int(data["lead_time_days"])
+            if data.get("material_grade") is not None:
+                fields["material_grade"] = data["material_grade"]
+        record = Model(**fields)
         session.add(record)
+        label = "raw materials" if target_table == "raw_materials" else "inventory"
         return {
             "ok": True,
-            "message": f"New item '{item_name}' added to inventory with quantity {new_qty}.",
+            "message": f"New item '{item_name}' added to {label} with quantity {new_qty}.",
             "is_update": False,
         }
 
 
-def generate_new_sku(item_name: str) -> str:
-    """Generate a unique sequential SKU like CUP-001, CUP-002, etc."""
+def generate_new_sku(item_name: str, target_table: str = "inventory_items") -> str:
+    """Generate a unique sequential SKU like CUP-001, CUP-002, etc.
+
+    Finished goods keep the existing name-derived prefix (e.g. "CUP-001"). Raw
+    materials are prefixed with "RM-" so the two are visually distinguishable while
+    still carrying the name hint (e.g. Flour → "RM-FLOU-001"). Uniqueness is checked
+    against the matching table.
+    """
     import re as _re
+    Model = _inv_model(target_table)
     clean = _re.sub(r"[^A-Za-z0-9]", "", item_name).upper()
-    prefix = clean[:4] if len(clean) >= 4 else (clean or "ITEM")
+    base = clean[:4] if len(clean) >= 4 else (clean or "ITEM")
+    prefix = f"RM-{base}" if target_table == "raw_materials" else base
 
     with get_session() as session:
         # Find existing SKUs with the same prefix
-        stmt = select(InventoryItem).where(
-            col(InventoryItem.sku).like(f"{prefix}-%")
+        stmt = select(Model).where(
+            col(Model.sku).like(f"{prefix}-%")
         )
         existing = session.exec(stmt).all()
 
@@ -458,14 +534,18 @@ def generate_new_sku(item_name: str) -> str:
         return f"{prefix}-{max_num + 1:03d}"
 
 
-def enrich_inventory_payload(payload: dict) -> dict:
+def enrich_inventory_payload(payload: dict, target_table: str = "inventory_items") -> dict:
     """Auto-fill missing SKU and unit_cost from the DB for inventory payloads.
+
+    target_table selects which stock table to look up against: "inventory_items"
+    (default) or "raw_materials". Default keeps every existing caller unchanged.
 
     For INSERT actions: mutates payload["data"] in place.
     For UPDATE actions: uses payload["conditions"] to look up the item and
         enriches payload["new_data"] with any missing values.
     Always sets payload["_ui_message"] at the top level for the HITL banner.
     """
+    Model = _inv_model(target_table)
     action = (payload.get("action") or "INSERT").upper()
 
     if action == "UPDATE":
@@ -479,7 +559,7 @@ def enrich_inventory_payload(payload: dict) -> dict:
 
         with get_session() as session:
             existing = session.exec(
-                select(InventoryItem).where(col(InventoryItem.item_name).ilike(item_name))
+                select(Model).where(col(Model.item_name).ilike(item_name))
             ).first()
 
             if existing:
@@ -511,8 +591,8 @@ def enrich_inventory_payload(payload: dict) -> dict:
 
     with get_session() as session:
         # Case-insensitive lookup
-        stmt = select(InventoryItem).where(
-            col(InventoryItem.item_name).ilike(item_name)
+        stmt = select(Model).where(
+            col(Model.item_name).ilike(item_name)
         )
         existing = session.exec(stmt).first()
 
@@ -537,7 +617,7 @@ def enrich_inventory_payload(payload: dict) -> dict:
         else:
             # New item: generate a unique SKU
             if not data.get("sku"):
-                data["sku"] = generate_new_sku(item_name)
+                data["sku"] = generate_new_sku(item_name, target_table)
             data["_ui_message"] = (
                 "New item detected. Generated SKU: "
                 + data["sku"]
@@ -577,17 +657,32 @@ def _parse_expiry_date(raw) -> date | None:
         return None
 
 
-def execute_batch_inventory(payload: dict) -> dict:
+def execute_batch_inventory(payload: dict, target_table: str = "inventory_items") -> dict:
     """Execute a batch_inventory OCR payload.
 
     Handles two transaction_type values:
-      "add"    — upsert each item into inventory_items (with batch/expiry)
+      "add"    — upsert each item into the stock table (with batch/expiry)
       "deduct" — FIFO deduction for each item + sale_record insert + finance entry
+
+    target_table selects the stock table for the "add"/"deduct" steps. It defaults to
+    "inventory_items" and may be overridden by payload["inventory_target"].
+
+    GAP (flagged): OCR receipts are supplier invoices that could be EITHER finished-good
+    restocks OR raw-material purchases, but the OCR payload carries no such distinction
+    today, so this defaults to inventory_items. A future receipt-confirmation clarifying
+    step (parallel to the chat flow in Task 3.6) should set payload["inventory_target"]
+    to "raw_materials" when appropriate. Until then, raw-material receipts must be added
+    via chat or the Raw Materials page. The "deduct" path always stays inventory_items
+    (raw materials are never sold).
 
     Returns {"ok": bool, "message": str}.
     """
     items: list[dict] = payload.get("data", [])
     tx_type: str = (payload.get("transaction_type") or "add").strip().lower()
+    # Allow an explicit override from the payload; default to the parameter.
+    add_table = (payload.get("inventory_target") or target_table or "inventory_items")
+    if add_table not in _INVENTORY_MODELS:
+        add_table = "inventory_items"
 
     if not items:
         return {"ok": False, "message": "No items provided in the batch_inventory payload."}
@@ -609,12 +704,13 @@ def execute_batch_inventory(payload: dict) -> dict:
                     "reorder_level": item.get("reorder_level", 10),
                     "sku":          item.get("sku"),
                 }
-                result = execute_inventory_upsert(_sanitize_data(item_data), session)
+                result = execute_inventory_upsert(_sanitize_data(item_data), session, add_table)
                 if not result["ok"]:
                     session.rollback()
                     return result
                 messages.append(result["message"])
             session.commit()
+        _refresh_grounding_cache(add_table)  # after successful commit (no-op for raw_materials)
 
     else:  # "deduct" — FIFO deduction cascade for each item
         with get_session() as session:
@@ -655,7 +751,7 @@ def execute_batch_inventory(payload: dict) -> dict:
 
                 # Insert finance entry
                 finance = FinanceEntry(
-                    entry_type        = "Income",
+                    entry_type        = "REVENUE",
                     amount            = sale_price,
                     description       = f"Sale of {qty_to_deduct}x {item_name} (OCR receipt, FIFO deduction)",
                     entry_date        = local_now(),
@@ -669,6 +765,7 @@ def execute_batch_inventory(payload: dict) -> dict:
                 )
 
             session.commit()
+        _refresh_grounding_cache("inventory_items")  # after successful commit
 
     return {
         "ok": True,
@@ -812,6 +909,7 @@ def execute_single_action(action_dict: dict) -> dict:
                     # Single commit covers FIFO deduction + sale insert + finance entry
                     session.commit()
                     session.refresh(new_sale)
+                    _refresh_grounding_cache("inventory_items")  # FIFO deduction changed stock
 
                     # Fetch customer data for PDF (outside the committed transaction)
                     customer_data = {}
@@ -858,12 +956,13 @@ def execute_single_action(action_dict: dict) -> dict:
                         "message":         f"Sale #{new_sale.sale_id} recorded. Grand Total: ${grand_total:.2f}.",
                     }
 
-                if target_table == "inventory_items":
-                    result = execute_inventory_upsert(cast_data, session)
+                if target_table in ("inventory_items", "raw_materials"):
+                    result = execute_inventory_upsert(cast_data, session, target_table)
                     if not result["ok"]:
                         session.rollback()
                         return result
                     session.commit()
+                    _refresh_grounding_cache(target_table)  # no-op for raw_materials
                     return result
 
                 # ── HR employees: explicit extraction so salary/is_active are never dropped ──
@@ -884,6 +983,7 @@ def execute_single_action(action_dict: dict) -> dict:
                     )
                     session.add(record)
                     session.commit()
+                    _refresh_grounding_cache("hr_employees")  # after successful commit
                     return {"ok": True, "message": f"Employee '{record.full_name}' added (salary: {salary_val:.2f}, active: {is_active_val})."}
 
                 # ── Leave request: resolve employee_name → employee_id, cascade is_active ──
@@ -900,8 +1000,9 @@ def execute_single_action(action_dict: dict) -> dict:
                         func.lower(HREmployee.full_name).contains(employee_name.strip().lower())
                     )
                     employee = session.exec(emp_query).first()
-                    if not employee:
+                    if not employee or employee.employee_id is None:
                         return {"ok": False, "message": f"Employee '{employee_name}' not found. Check the name and try again."}
+                    resolved_emp_id: int = employee.employee_id
 
                     # Parse dates
                     def _parse_date(val) -> date:
@@ -921,7 +1022,7 @@ def execute_single_action(action_dict: dict) -> dict:
 
                     # Insert leave record
                     leave_rec = LeaveRequest(
-                        employee_id  = employee.employee_id,
+                        employee_id  = resolved_emp_id,
                         start_date   = start_dt,
                         end_date     = end_dt,
                         reason       = cast_data.get("reason") or None,
@@ -996,6 +1097,7 @@ def execute_single_action(action_dict: dict) -> dict:
                 record = model_cls(**clean)
                 session.add(record)
                 session.commit()
+                _refresh_grounding_cache(target_table)  # no-op unless a grounding table
                 return {"ok": True, "message": f"Inserted into {target_table}."}
 
             elif action == "UPDATE":
@@ -1052,6 +1154,7 @@ def execute_single_action(action_dict: dict) -> dict:
                 session.add(record)
                 session.commit()
                 session.refresh(record)
+                _refresh_grounding_cache(target_table)  # no-op unless a grounding table
                 return {"ok": True, "message": f"Updated {target_table}: changed {', '.join(updated_fields)}."}
 
             elif action == "DELETE":
@@ -1075,6 +1178,7 @@ def execute_single_action(action_dict: dict) -> dict:
                 for obj in objs:
                     session.delete(obj)
                 session.commit()
+                _refresh_grounding_cache(target_table)  # no-op unless a grounding table
                 return {"ok": True, "message": f"Deleted {len(objs)} record(s) from {target_table}."}
 
             else:
@@ -1225,11 +1329,16 @@ def preview_sale(item_name: str, quantity_sold: int) -> dict:
 # ---------------------------------------------------------------------------
 # Inventory upsert preview helper (used by app.py before HITL popup)
 # ---------------------------------------------------------------------------
-def preview_inventory_upsert(item_name: str) -> dict:
-    """Check if item exists. Returns {"exists": bool, "current_quantity": int | None}."""
+def preview_inventory_upsert(item_name: str, target_table: str = "inventory_items") -> dict:
+    """Check if item exists. Returns {"exists": bool, "current_quantity": int | None}.
+
+    target_table selects the stock table (default "inventory_items"); raw-material
+    previews pass "raw_materials". Default keeps every existing caller unchanged.
+    """
+    Model = _inv_model(target_table)
     try:
         with get_session() as session:
-            stmt = select(InventoryItem).where(InventoryItem.item_name == item_name)
+            stmt = select(Model).where(Model.item_name == item_name)
             inv = session.exec(stmt).first()
             if inv:
                 return {"exists": True, "current_quantity": inv.quantity, "sku": inv.sku}

@@ -1,0 +1,6 @@
+/* RawMaterialsPage.css — minor overrides on top of the reused ProductionPage.css.
+   Keeps the same dark-mode aesthetic (deep navy, purple/blue accents). */
+
+.production-page .production-title-icon {
+  color: #a78bfa; /* purple accent to distinguish Raw Materials from Production (blue) */
+}

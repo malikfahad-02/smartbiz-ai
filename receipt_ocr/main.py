@@ -19,7 +19,7 @@ from datetime import datetime as dt
 from tz_utils import local_now
 from typing import Any
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -43,10 +43,13 @@ from db_utils import (
     build_where_clause,
     get_low_stock_alerts,
     get_expiry_alerts,
+    get_raw_material_alerts,
 )
 from payroll_service import execute_monthly_payroll
 from finance_service import generate_profit_and_loss, get_top_products
 from admin_service import get_approved_leaves, update_user_profile, change_user_password
+from auth_middleware import create_access_token, get_current_user, require_admin
+import production_service
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +62,14 @@ logger = logging.getLogger(__name__)
 async def lifespan(application: FastAPI):
     logger.info("SmartBiz AI API starting up...")
     init_db()
+    # Seed the live grounding cache so chat has real entity names from the first
+    # request (rather than starting empty). Never blocks startup — fully guarded.
+    try:
+        from live_cache import refresh_all
+        refresh_all()
+        logger.info("Live grounding cache primed at startup.")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Live cache prime at startup failed (continuing): %s", exc)
     yield
     logger.info("SmartBiz AI API shutting down.")
 
@@ -141,6 +152,7 @@ def _serialize_row(row: dict) -> dict:
 async def upload_receipt(
     file: UploadFile = File(...),
     command: str = Form(""),
+    current_user: dict = Depends(get_current_user),
 ):
     """Full receipt pipeline: OCR -> Agent -> pending action payload."""
     try:
@@ -182,7 +194,7 @@ async def upload_receipt(
 # ============================================================================
 
 @app.post("/api/chat")
-async def chat(body: ChatRequest):
+async def chat(body: ChatRequest, current_user: dict = Depends(get_current_user)):
     """Chat with the SmartBiz AI assistant."""
     try:
         session_id = body.session_id or "default_user"
@@ -192,7 +204,7 @@ async def chat(body: ChatRequest):
             cleanup_old_chats(db_session)
 
             # Run LLM routing + DB read (if read_db intent)
-            result = handle_chat(body.message, body.history, db_session=db_session)
+            result = handle_chat(body.message, body.history, db_session=db_session, session_id=session_id)
 
         if result.get("intent") == "read_db":
             payload = result.get("payload", {})
@@ -265,7 +277,7 @@ async def chat(body: ChatRequest):
 
 
 @app.get("/api/chat/history/{session_id}")
-def get_chat_history(session_id: str):
+def get_chat_history(session_id: str, current_user: dict = Depends(get_current_user)):
     """Return chat messages from the last 48 hours for the given session."""
     with get_session() as db_session:
         messages = get_recent_chat_history(session_id=session_id, db_session=db_session)
@@ -277,7 +289,7 @@ def get_chat_history(session_id: str):
 # ============================================================================
 
 @app.get("/api/inventory/alerts")
-def get_inventory_alerts():
+def get_inventory_alerts(current_user: dict = Depends(get_current_user)):
     """Return merged expiry + low-stock alerts for the UI notification bar.
 
     Expiry alerts are sorted nearest-first and appear before low-stock alerts
@@ -291,14 +303,54 @@ def get_inventory_alerts():
 
 
 # ============================================================================
+# GET /api/raw-materials/alerts
+# ============================================================================
+
+@app.get("/api/raw-materials/alerts")
+def get_raw_materials_alerts(current_user: dict = Depends(get_current_user)):
+    """Return merged expiry + low-stock alerts for raw materials (mirrors
+    /api/inventory/alerts but queries the raw_materials table)."""
+    with get_session() as db_session:
+        alerts = get_raw_material_alerts(db_session)
+    # Keep expiry (critical) first, then low-stock — consistent with inventory alerts.
+    alerts.sort(key=lambda a: 0 if a.get("type") == "expiry" else 1)
+    return {"alerts": alerts, "total": len(alerts)}
+
+
+# ============================================================================
 # POST /api/execute-action
 # ============================================================================
 
 @app.post("/api/execute-action")
-async def execute_confirmed(body: ExecuteActionRequest):
+async def execute_confirmed(body: ExecuteActionRequest, current_user: dict = Depends(get_current_user)):
     """Execute a user-confirmed HITL action payload."""
     try:
-        validation = validate_action_payload(body.payload)
+        payload = body.payload
+
+        # ── Production order (Track B3): dedicated HITL action ───────────────
+        if isinstance(payload, dict) and payload.get("action_type") == "create_production_batch":
+            p = payload.get("payload", payload)
+            deadline = None
+            if p.get("deadline"):
+                try:
+                    deadline = date.fromisoformat(str(p["deadline"])[:10])
+                except ValueError:
+                    deadline = None
+            batch = production_service.create_batch(
+                product_sku=p["product_sku"],
+                quantity_to_produce=p["quantity_to_produce"],
+                assigned_to_id=p.get("assigned_to_id"),
+                deadline=deadline,
+                notes=p.get("notes"),
+                created_by_id=int(current_user["sub"]),
+            )
+            return _ok({
+                "success": True,
+                "message": f"Production batch created: {p['quantity_to_produce']}x {p.get('product_name', '')}",
+                "batch": batch,
+            })
+
+        validation = validate_action_payload(payload)
         if not validation["ok"]:
             raise HTTPException(status_code=400, detail=validation["message"])
 
@@ -318,7 +370,7 @@ async def execute_confirmed(body: ExecuteActionRequest):
 # ============================================================================
 
 @app.get("/api/data/{table}")
-async def get_data(table: str, search: str = ""):
+async def get_data(table: str, search: str = "", current_user: dict = Depends(get_current_user)):
     """Fetch rows from an ERP table as JSON array."""
     if table not in ALLOWED_TABLES:
         raise HTTPException(
@@ -381,12 +433,23 @@ async def login(body: LoginRequest):
         if not user.is_approved:
             raise HTTPException(status_code=403, detail="Your account is pending admin approval.")
 
+        # Role is derived from department (users table has no role column).
+        role = "Admin" if user.department == "Admin" else "Employee"
+        access_token = create_access_token({
+            "sub": str(user.id),
+            "role": role,
+            "name": user.name,
+        })
+
         return _ok({
+            "access_token": access_token,
+            "token_type": "bearer",
             "id": user.id,
+            "user_id": user.id,
             "name": user.name,
             "email": user.email,
             "department": user.department,
-            "role": "Admin" if user.department == "Admin" else "Employee",
+            "role": role,
             "is_approved": user.is_approved,
             "avatar": None,
         })
@@ -445,7 +508,7 @@ async def signup(body: UserCreate):
 # ============================================================================
 
 @app.get("/api/admin/pending-users")
-async def get_pending_users():
+async def get_pending_users(current_user: dict = Depends(require_admin)):
     """List all users awaiting admin approval."""
     with get_session() as session:
         stmt = select(User).where(User.is_approved == False).order_by(col(User.created_at).desc())  # type: ignore[arg-type]
@@ -468,7 +531,7 @@ async def get_pending_users():
 # ============================================================================
 
 @app.post("/api/admin/approve-user/{user_id}")
-async def approve_user(user_id: int):
+async def approve_user(user_id: int, current_user: dict = Depends(require_admin)):
     """Approve a pending user account."""
     with get_session() as session:
         user = session.get(User, user_id)
@@ -486,7 +549,7 @@ async def approve_user(user_id: int):
 # ============================================================================
 
 @app.get("/api/dashboard-stats")
-async def dashboard_stats():
+async def dashboard_stats(current_user: dict = Depends(get_current_user)):
     """Aggregated stats for the React dashboard — all from live DB."""
     from datetime import timedelta
     try:
@@ -614,7 +677,7 @@ async def get_employee_by_id(employee_id: int):
 # ============================================================================
 
 @app.patch("/api/hr/employee/{employee_id}")
-async def update_employee_by_id(employee_id: int, updates: dict = Body(...)):
+async def update_employee_by_id(employee_id: int, updates: dict = Body(...), current_user: dict = Depends(require_admin)):
     """Update specific fields of an HR employee."""
     with get_session() as session:
         employee = session.exec(
@@ -641,7 +704,7 @@ class AttendanceMarkRequest(BaseModel):
 
 
 @app.get("/api/hr/attendance")
-async def get_attendance(date: str = ""):
+async def get_attendance(date: str = "", current_user: dict = Depends(require_admin)):
     """Fetch attendance for a given date.
 
     Starts from hr_employees so ALL active employees always appear — even those
@@ -708,7 +771,7 @@ async def get_attendance(date: str = ""):
 
 
 @app.post("/api/hr/attendance/mark")
-async def mark_attendance(body: AttendanceMarkRequest):
+async def mark_attendance(body: AttendanceMarkRequest, current_user: dict = Depends(require_admin)):
     """Bulk mark attendance for employees on a given date.
 
     Upserts: if a record already exists for (employee_id, date), updates it;
@@ -774,7 +837,7 @@ async def health():
 # ============================================================================
 
 @app.get("/api/customers")
-def get_all_customers():
+def get_all_customers(current_user: dict = Depends(get_current_user)):
     """Return all customers ordered by name for the HITL sales dropdown."""
     with get_session() as db_session:
         customers = db_session.exec(
@@ -806,7 +869,7 @@ def download_invoice(filename: str):
 # ============================================================================
 
 @app.get("/api/reports/top-products")
-def top_products_endpoint(limit: int = 10):
+def top_products_endpoint(limit: int = 10, current_user: dict = Depends(get_current_user)):
     """
     Returns top N products by revenue with their percentage of grand total.
     Uses raw SQL via engine.connect() for maximum SQLModel/SQLAlchemy compatibility.
@@ -891,7 +954,7 @@ class ReportGenerateRequest(BaseModel):
 
 
 @app.post("/api/reports/generate")
-def generate_report(body: ReportGenerateRequest):
+def generate_report(body: ReportGenerateRequest, current_user: dict = Depends(get_current_user)):
     """Accept structured table data and return a PDF download URL."""
     from report_pdf_service import generate_report_pdf
     filename = generate_report_pdf(
@@ -926,7 +989,7 @@ class PasswordChangeBody(BaseModel):
 # ============================================================================
 
 @app.get("/api/admin/approved-leaves")
-async def approved_leaves():
+async def approved_leaves(current_user: dict = Depends(require_admin)):
     """Return employees currently on approved leave (overlapping today)."""
     with get_session() as db_session:
         return _ok(get_approved_leaves(db_session))
@@ -937,7 +1000,7 @@ async def approved_leaves():
 # ============================================================================
 
 @app.put("/api/users/update-profile")
-async def update_profile(body: ProfileUpdateBody):
+async def update_profile(body: ProfileUpdateBody, current_user: dict = Depends(get_current_user)):
     """Update the authenticated user's display name and email."""
     with get_session() as db_session:
         return _ok(
@@ -955,7 +1018,7 @@ async def update_profile(body: ProfileUpdateBody):
 # ============================================================================
 
 @app.put("/api/users/change-password")
-async def change_password(body: PasswordChangeBody):
+async def change_password(body: PasswordChangeBody, current_user: dict = Depends(get_current_user)):
     """Verify the current password then hash and save the new one."""
     with get_session() as db_session:
         return _ok(
@@ -966,3 +1029,98 @@ async def change_password(body: PasswordChangeBody):
                 db_session=db_session,
             )
         )
+
+
+# ============================================================================
+# Production & Manufacturing  (Track B)
+# ============================================================================
+
+class ProductionBatchCreate(BaseModel):
+    product_sku: str
+    quantity_to_produce: int
+    assigned_to_id: int | None = None
+    deadline: str | None = None  # ISO date "YYYY-MM-DD"
+    notes: str | None = None
+
+
+class BatchStatusUpdate(BaseModel):
+    status: str
+
+
+class BOMItemCreate(BaseModel):
+    finished_product_sku: str
+    raw_material_sku: str
+    quantity_per_unit: float
+
+
+@app.get("/api/production/kpis")
+def production_kpis(current_user: dict = Depends(get_current_user)):
+    """Header KPIs for the Production page."""
+    return production_service.get_production_kpis()
+
+
+@app.get("/api/production/batches")
+def production_batches(status: str = "", current_user: dict = Depends(get_current_user)):
+    """List production batches, optionally filtered by status."""
+    return production_service.get_all_batches(status_filter=status or None)
+
+
+@app.get("/api/production/batches/{batch_id}")
+def production_batch_detail(batch_id: int, current_user: dict = Depends(get_current_user)):
+    """Fetch a single production batch by id."""
+    return production_service.get_batch_by_id(batch_id)
+
+
+@app.post("/api/production/batches")
+def production_batch_create(body: ProductionBatchCreate, current_user: dict = Depends(get_current_user)):
+    """Create a new production batch. created_by comes from the JWT."""
+    deadline = None
+    if body.deadline:
+        try:
+            deadline = date.fromisoformat(body.deadline.strip()[:10])
+        except ValueError:
+            raise HTTPException(status_code=422, detail="deadline must be an ISO date (YYYY-MM-DD).")
+    return production_service.create_batch(
+        product_sku=body.product_sku,
+        quantity_to_produce=body.quantity_to_produce,
+        assigned_to_id=body.assigned_to_id,
+        deadline=deadline,
+        notes=body.notes,
+        created_by_id=int(current_user["sub"]),
+    )
+
+
+@app.patch("/api/production/batches/{batch_id}/status")
+def production_batch_status(batch_id: int, body: BatchStatusUpdate, current_user: dict = Depends(require_admin)):
+    """Advance a batch's status. FINISHED triggers the inventory automation. Admin only."""
+    new_status = (body.status or "").strip().upper()
+    if new_status not in ("ASSEMBLING", "QC", "FINISHED"):
+        raise HTTPException(
+            status_code=422,
+            detail="status must be one of ASSEMBLING, QC, FINISHED.",
+        )
+    return production_service.update_batch_status(batch_id, new_status)
+
+
+@app.get("/api/production/bom")
+def production_bom(product_sku: str = "", current_user: dict = Depends(get_current_user)):
+    """List BOM rules — for one product if product_sku given, else all grouped by product."""
+    if product_sku.strip():
+        return production_service.get_bom_items(product_sku.strip())
+    return production_service.get_all_bom_items()
+
+
+@app.post("/api/production/bom")
+def production_bom_create(body: BOMItemCreate, current_user: dict = Depends(require_admin)):
+    """Create a BOM rule. Admin only."""
+    return production_service.create_bom_item(
+        finished_product_sku=body.finished_product_sku,
+        raw_material_sku=body.raw_material_sku,
+        quantity_per_unit=body.quantity_per_unit,
+    )
+
+
+@app.delete("/api/production/bom/{bom_id}")
+def production_bom_delete(bom_id: int, current_user: dict = Depends(require_admin)):
+    """Delete a BOM rule (blocked if an active batch uses its product). Admin only."""
+    return production_service.delete_bom_item(bom_id)

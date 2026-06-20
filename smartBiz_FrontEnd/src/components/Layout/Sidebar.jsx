@@ -13,6 +13,8 @@ import {
   HiOutlineChevronRight,
   HiOutlineArrowRightOnRectangle,
   HiOutlineClipboardDocumentCheck,
+  HiOutlineWrenchScrewdriver,
+  HiOutlineBeaker,
 } from 'react-icons/hi2';
 import useAuthStore from '@/stores/authStore';
 import './Sidebar.css';
@@ -22,6 +24,8 @@ const navItems = [
   { path: '/receipts', label: 'Receipt Scanner', icon: HiOutlineDocumentText },
   { path: '/chat', label: 'Chat Assistant', icon: HiOutlineChatBubbleLeftRight },
   { divider: true, label: 'ERP Modules' },
+  { path: '/raw-materials', label: 'Raw Materials', icon: HiOutlineBeaker },
+  { path: '/production', label: 'Production', icon: HiOutlineWrenchScrewdriver },
   { path: '/inventory', label: 'Inventory', icon: HiOutlineCube },
   { path: '/sales', label: 'Sales', icon: HiOutlineShoppingCart },
   { path: '/finance', label: 'Finance', icon: HiOutlineBanknotes },

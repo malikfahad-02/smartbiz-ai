@@ -45,6 +45,7 @@ except ImportError:
 # Third-party — ORM layer
 # ──────────────────────────────────────────────────────────────────────────────
 from sqlmodel import Field, Session, SQLModel, create_engine, select, col
+from sqlalchemy import UniqueConstraint, CheckConstraint
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Third-party — LLM inference client
@@ -94,6 +95,42 @@ class InventoryItem(SQLModel, table=True):
     expiry_date: Optional[DateType] = Field(default=None)
 
     # created_at — used as FIFO fallback sort key when expiry_date is equal
+    created_at: Optional[datetime] = Field(default_factory=local_now)
+
+
+class RawMaterial(SQLModel, table=True):
+    """Raw-material inventory — structurally parallel to InventoryItem, NOT a filtered
+    view of it. Raw materials are consumed by the Production module (BOM → FINISHED
+    automation) and are never sold directly.
+
+    SHARED fields mirror InventoryItem EXACTLY (same names + types) so the shared
+    FIFO/upsert helpers in database_execution.py work across both tables via a simple
+    target_table switch. In particular:
+      • quantity is int (not float) — keeps the int-based FIFO logic identical.
+      • sku is indexed but NOT unique — multiple batches of one material coexist as
+        separate rows (different batch_number), exactly like InventoryItem, which the
+        Production FINISHED automation relies on (sum-across-batches then FIFO deduct).
+      • created_at uses default_factory=local_now, matching every other table here.
+    The three EXTRA fields below exist only on raw materials and are nullable so
+    chat-driven creation stays fast (full detail editable later in the UI).
+    """
+
+    __tablename__: ClassVar[str] = "raw_materials"  # type: ignore[assignment]
+
+    item_id: Optional[int] = Field(default=None, primary_key=True)
+    item_name: str = Field(index=True)
+    sku: str = Field(index=True)
+    quantity: int = Field(default=0)
+    unit_cost: float = Field(default=0.0)
+    reorder_level: int = Field(default=10)
+    batch_number: Optional[str] = Field(default=None, index=True)
+    expiry_date: Optional[DateType] = Field(default=None)
+
+    # Fields unique to raw materials (not present on InventoryItem).
+    supplier: Optional[str] = Field(default=None)
+    lead_time_days: Optional[int] = Field(default=None)
+    material_grade: Optional[str] = Field(default=None)
+
     created_at: Optional[datetime] = Field(default_factory=local_now)
 
 
@@ -260,6 +297,63 @@ def cleanup_old_chats(db_session: Session) -> None:
     for msg in old_msgs:
         db_session.delete(msg)
     db_session.commit()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §1c  Production / Manufacturing Domain — Bill of Materials + Production Batches
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class BOMItem(SQLModel, table=True):
+    """Bill of Materials — one row defines a raw material required to build one unit
+    of a finished product.
+
+    NOTE: finished_product_sku / raw_material_sku are plain indexed columns, NOT
+    database foreign keys. `inventory_items.sku` is non-unique (multiple batches of
+    the same item coexist with different batch_numbers), so a SQL FK to it is not
+    possible. SKU existence is validated in production_service at write time.
+    """
+
+    __tablename__: ClassVar[str] = "bom_items"  # type: ignore[assignment]
+    __table_args__ = (UniqueConstraint("finished_product_sku", "raw_material_sku"),)
+
+    bom_id: Optional[int] = Field(default=None, primary_key=True)
+    finished_product_sku: str = Field(index=True)
+    raw_material_sku: str = Field(index=True)
+    quantity_per_unit: float
+    created_at: Optional[datetime] = Field(default_factory=local_now)
+
+
+class ProductionBatch(SQLModel, table=True):
+    """A single production run — an order to build a quantity of a finished product,
+    tracked through the lifecycle PENDING → ASSEMBLING → QC → FINISHED.
+
+    product_name / assigned_to_name / created_by_name are denormalised copies stored
+    at creation time so the batch-list endpoint avoids JOINs on every read.
+    product_sku is validated against inventory_items in production_service (no SQL FK,
+    same non-unique-sku reason as BOMItem).
+    """
+
+    __tablename__: ClassVar[str] = "production_batches"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('PENDING','ASSEMBLING','QC','FINISHED')",
+            name="ck_production_batches_status",
+        ),
+    )
+
+    batch_id: Optional[int] = Field(default=None, primary_key=True)
+    product_sku: str = Field(index=True)
+    product_name: str
+    quantity_to_produce: int
+    assigned_to: Optional[int] = Field(default=None, foreign_key="hr_employees.employee_id")
+    assigned_to_name: Optional[str] = Field(default=None)
+    deadline: Optional[DateType] = Field(default=None)
+    status: str = Field(default="PENDING", index=True)
+    notes: Optional[str] = Field(default=None)
+    created_by: Optional[int] = Field(default=None, foreign_key="users.id")
+    created_by_name: Optional[str] = Field(default=None)
+    created_at: Optional[datetime] = Field(default_factory=local_now)
+    finished_at: Optional[datetime] = Field(default=None)
 
 
 # =============================================================================
@@ -758,7 +852,7 @@ def generate_database_action(
 
         "FIELD RULES:\n"
         "- Do NOT include primary key fields (auto-generated by the database).\n"
-        "- entry_type: must be exactly 'INCOME' or 'EXPENSE'.\n"
+        "- entry_type: must be exactly 'REVENUE' or 'EXPENSE'.\n"
         "- If sku is missing from the receipt, generate one from the item name: "
         "take the first 8 alphanumeric characters, uppercase, append a dash and "
         "a 3-digit index (e.g. \"COFFEELAT-001\").\n"

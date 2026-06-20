@@ -106,7 +106,7 @@ export default function ChatPage() {
             <ChatMessage
               key={msg.id}
               message={msg}
-              pendingAction={msg.payload ? pendingAction : null}
+              pendingAction={(msg.payload || msg.pendingActionData) ? pendingAction : null}
               onConfirm={handleConfirm}
               onDiscard={handleDiscard}
               onClose={handleClose}

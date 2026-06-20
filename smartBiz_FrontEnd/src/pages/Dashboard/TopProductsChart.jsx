@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { authHeaders } from '@/services/api';
 
 // ── Bar gradients — unique per product, cycles if > 8 ────────────────────────
 const BAR_GRADIENTS = [
@@ -31,7 +32,7 @@ export default function TopProductsChart({ limit = 10 }) {
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch(`/api/reports/top-products?limit=${limit}`);
+        const res = await fetch(`/api/reports/top-products?limit=${limit}`, { headers: authHeaders() });
         console.log('[TopProductsChart] HTTP status:', res.status);
         if (!res.ok) {
           const errText = await res.text();
