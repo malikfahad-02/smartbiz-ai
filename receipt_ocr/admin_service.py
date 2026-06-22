@@ -15,7 +15,7 @@ from __future__ import annotations
 from datetime import date
 
 from fastapi import HTTPException
-from sqlmodel import select, Session
+from sqlmodel import select, Session, col
 
 from database_agent import (
     User,
@@ -33,7 +33,7 @@ def get_approved_leaves(db_session: Session) -> list[dict]:
     today = date.today()
     rows = db_session.exec(
         select(LeaveRequest, HREmployee)
-        .join(HREmployee, LeaveRequest.employee_id == HREmployee.employee_id)
+        .join(HREmployee, col(LeaveRequest.employee_id) == col(HREmployee.employee_id))
         .where(LeaveRequest.status == "Approved")
         .where(LeaveRequest.start_date <= today)
         .where(LeaveRequest.end_date >= today)

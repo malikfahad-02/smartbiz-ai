@@ -16,13 +16,11 @@ import {
   HiOutlineArrowPath,
   HiOutlinePlus,
   HiOutlineSparkles,
-  HiOutlinePaperAirplane,
   HiOutlineMagnifyingGlass,
   HiOutlineCheckCircle,
   HiOutlineClipboardDocumentList,
   HiOutlineExclamationTriangle,
   HiOutlineTrash,
-  HiXMark,
 } from 'react-icons/hi2';
 import {
   getProductionKpis,
@@ -34,8 +32,6 @@ import {
   deleteBomItem,
   getData,
   fetchRawMaterials,
-  sendChat,
-  confirmAction,
 } from '@/services/api';
 import useAuthStore from '@/stores/authStore';
 import Modal from '@/components/UI/Modal';
@@ -79,11 +75,6 @@ export default function ProductionPage() {
   const [employees, setEmployees] = useState([]);
   const [rawMaterials, setRawMaterials] = useState([]);
 
-  // NLP command bar
-  const [nlpText, setNlpText] = useState('');
-  const [nlpBusy, setNlpBusy] = useState(false);
-  const [pendingAction, setPendingAction] = useState(null); // { action_type, payload, preview_text }
-
   // Modals
   const [showCreate, setShowCreate] = useState(false);
   const [showBom, setShowBom] = useState(false);
@@ -124,54 +115,6 @@ export default function ProductionPage() {
       /* non-fatal — dropdowns just stay empty */
     }
   }, [inventory, employees, rawMaterials]);
-
-  // -- NLP command bar --------------------------------------------------------
-  const handleNlp = async (e) => {
-    e.preventDefault();
-    const text = nlpText.trim();
-    if (!text || nlpBusy) return;
-    setNlpBusy(true);
-    setPendingAction(null);
-    try {
-      const res = await sendChat(text);
-      if (!res.success) {
-        toast.error(res.error || 'Assistant unavailable');
-        return;
-      }
-      const data = res.data || {};
-      if (data.pending_action && data.pending_action.action_type === 'create_production_batch') {
-        setPendingAction(data.pending_action);
-      } else {
-        // Any other intent → just surface the assistant's text reply.
-        toast(data.response || 'No production order detected in that message.', { icon: '💬', duration: 5000 });
-      }
-    } catch {
-      toast.error('Network error talking to the assistant');
-    } finally {
-      setNlpBusy(false);
-    }
-  };
-
-  const confirmPending = async () => {
-    if (!pendingAction) return;
-    setNlpBusy(true);
-    try {
-      const res = await confirmAction(pendingAction);
-      if (res.success) {
-        const msg = res.data?.message || 'Production batch created.';
-        toast.success(msg);
-        setPendingAction(null);
-        setNlpText('');
-        refresh();
-      } else {
-        toast.error(res.error || 'Failed to create batch');
-      }
-    } catch {
-      toast.error('Network error while creating batch');
-    } finally {
-      setNlpBusy(false);
-    }
-  };
 
   // -- Status advance ---------------------------------------------------------
   const advanceStatus = async (batch) => {
@@ -277,39 +220,6 @@ export default function ProductionPage() {
             </div>
           );
         })}
-      </div>
-
-      {/* NLP command bar */}
-      <div className="prod-nlp card-static">
-        <form className="prod-nlp-form" onSubmit={handleNlp}>
-          <HiOutlineSparkles className="prod-nlp-spark" />
-          <input
-            type="text"
-            className="prod-nlp-input"
-            placeholder='Try: "Assign Ahmed to produce 50 Office Chairs by 2026-07-01"'
-            value={nlpText}
-            onChange={(e) => setNlpText(e.target.value)}
-            disabled={nlpBusy}
-          />
-          <button type="submit" className="prod-btn prod-btn-primary" disabled={nlpBusy || !nlpText.trim()}>
-            {nlpBusy ? <HiOutlineArrowPath className="spin" /> : <HiOutlinePaperAirplane />}
-            <span>Parse</span>
-          </button>
-        </form>
-
-        {pendingAction && (
-          <div className="prod-pending">
-            <pre className="prod-pending-preview">{pendingAction.preview_text}</pre>
-            <div className="prod-pending-actions">
-              <button className="prod-btn prod-btn-ghost" onClick={() => setPendingAction(null)} disabled={nlpBusy}>
-                <HiXMark /> Cancel
-              </button>
-              <button className="prod-btn prod-btn-primary" onClick={confirmPending} disabled={nlpBusy}>
-                <HiOutlineCheckCircle /> Confirm &amp; Create
-              </button>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Filters */}
