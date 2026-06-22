@@ -356,6 +356,60 @@ class ProductionBatch(SQLModel, table=True):
     finished_at: Optional[datetime] = Field(default=None)
 
 
+class Vendor(SQLModel, table=True):
+    """Supply-chain vendor / supplier. Purchase orders reference a vendor; raw
+    materials and inventory are restocked from received POs.
+    """
+
+    __tablename__: ClassVar[str] = "vendors"  # type: ignore[assignment]
+
+    vendor_id: Optional[int] = Field(default=None, primary_key=True)
+    name: str = Field(index=True)
+    contact_email: Optional[str] = Field(default=None)
+    contact_phone: Optional[str] = Field(default=None)
+    lead_time_days: int = Field(default=7)
+    address: Optional[str] = Field(default=None)
+    notes: Optional[str] = Field(default=None)
+    is_active: bool = Field(default=True, index=True)
+    created_at: Optional[datetime] = Field(default_factory=local_now)
+
+
+class PurchaseOrder(SQLModel, table=True):
+    """A purchase order placed on a vendor to restock one item. Lifecycle:
+    DRAFT → SENT → RECEIVED (or CANCELLED). The RECEIVED transition restocks the
+    target table (inventory_items or raw_materials) and books a Procurement expense.
+
+    vendor_name / item are denormalised so the PO list endpoint avoids JOINs.
+    target_table records where the received stock goes; defaults to inventory_items.
+    is_auto_generated marks POs created by the auto-reorder scheduler.
+    """
+
+    __tablename__: ClassVar[str] = "purchase_orders"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('DRAFT','SENT','RECEIVED','CANCELLED')",
+            name="ck_purchase_orders_status",
+        ),
+    )
+
+    po_id: Optional[int] = Field(default=None, primary_key=True)
+    vendor_id: Optional[int] = Field(default=None, foreign_key="vendors.vendor_id", index=True)
+    vendor_name: Optional[str] = Field(default=None)
+    item_name: str = Field(index=True)
+    sku: Optional[str] = Field(default=None)
+    target_table: str = Field(default="inventory_items")  # inventory_items | raw_materials
+    quantity: int = Field(default=0)
+    unit_cost: float = Field(default=0.0)
+    total_cost: float = Field(default=0.0)
+    status: str = Field(default="DRAFT", index=True)
+    is_auto_generated: bool = Field(default=False, index=True)
+    expected_date: Optional[DateType] = Field(default=None)
+    notes: Optional[str] = Field(default=None)
+    created_by: Optional[int] = Field(default=None, foreign_key="users.id")
+    created_at: Optional[datetime] = Field(default_factory=local_now)
+    received_at: Optional[datetime] = Field(default=None)
+
+
 # =============================================================================
 # §2  Database Engine & Session Factory
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -410,6 +464,24 @@ def init_db() -> None:
         )
         conn.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS ix_hr_employees_is_active ON hr_employees (is_active)"
+        )
+        # Supply-chain (vendors / purchase_orders) indexes — create_all builds the
+        # tables; these add the lookup indexes the SCM queries rely on.
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_vendors_name ON vendors (name)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_vendors_is_active ON vendors (is_active)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_purchase_orders_status ON purchase_orders (status)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_purchase_orders_vendor_id ON purchase_orders (vendor_id)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_purchase_orders_is_auto_generated "
+            "ON purchase_orders (is_auto_generated)"
         )
 
 

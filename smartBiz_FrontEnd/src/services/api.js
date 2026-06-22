@@ -347,3 +347,60 @@ export async function deleteBomItem(bomId) {
     method: 'DELETE',
   }));
 }
+
+// ============================================
+// Supply Chain Management (vendors + purchase orders)
+// ============================================
+// The /api/scm/* endpoints are _ok()-wrapped server-side, so request() already
+// returns { success, data } — no normalizeRaw() needed here.
+
+/** GET /api/scm/kpis */
+export async function getScmKpis() {
+  return request('/api/scm/kpis');
+}
+
+/** GET /api/scm/vendors?active_only= */
+export async function getVendors(activeOnly = false) {
+  const q = activeOnly ? '?active_only=true' : '';
+  return request(`/api/scm/vendors${q}`);
+}
+
+/** POST /api/scm/vendors — { name, contact_email?, contact_phone?, lead_time_days, address?, notes? } */
+export async function createVendor(payload) {
+  return request('/api/scm/vendors', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/** GET /api/scm/purchase-orders?status= */
+export async function getPurchaseOrders(status = '') {
+  const q = status ? `?status=${encodeURIComponent(status)}` : '';
+  return request(`/api/scm/purchase-orders${q}`);
+}
+
+/** POST /api/scm/purchase-orders — { item_name, quantity, unit_cost, vendor_id?, sku?, target_table?, expected_date?, notes? } */
+export async function createPurchaseOrder(payload) {
+  return request('/api/scm/purchase-orders', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/** PATCH /api/scm/purchase-orders/{id}/status  (admin only) — status: SENT|RECEIVED|CANCELLED */
+export async function updatePoStatus(poId, status) {
+  return request(`/api/scm/purchase-orders/${poId}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status }),
+  });
+}
+
+/** GET /api/scm/forecast — reorder forecast (lazy-loaded by the Forecast tab) */
+export async function getScmForecast() {
+  return request('/api/scm/forecast');
+}
+
+/** POST /api/scm/auto-reorder  (admin only) — manually trigger the reorder scan */
+export async function runAutoReorder() {
+  return request('/api/scm/auto-reorder', { method: 'POST' });
+}

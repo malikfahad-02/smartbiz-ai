@@ -53,6 +53,8 @@ ALLOWED_TABLES: set[str] = {
     "users",
     "production_batches",
     "bom_items",
+    "vendors",
+    "purchase_orders",
 }
 
 # Columns that must never appear in read query output (security)
@@ -83,6 +85,15 @@ _TABLE_ALIASES_READ: dict[str, str] = {
     "user":         "users",
     "account":      "users",
     "accounts":     "users",
+    "vendor":       "vendors",
+    "supplier":     "vendors",
+    "suppliers":    "vendors",
+    "po":           "purchase_orders",
+    "pos":          "purchase_orders",
+    "purchase_order": "purchase_orders",
+    "purchase_orders": "purchase_orders",
+    "raw_material": "raw_materials",
+    "raw_materials": "raw_materials",
 }
 
 # FK join definitions — only tables that need JOINs are listed with content.
@@ -107,6 +118,8 @@ JOIN_MAP: dict[str, dict[str, Any]] = {
 DATE_COLUMN_MAP: dict[str, str] = {
     "sale_records":    "sale_records.sale_date",
     "raw_materials":   "raw_materials.created_at",
+    "vendors":         "vendors.created_at",
+    "purchase_orders": "purchase_orders.created_at",
     "finance_entries": "finance_entries.entry_date",
     "hr_employees":    "hr_employees.joining_date",
     "attendance_logs": "attendance_logs.date",
@@ -120,6 +133,8 @@ SEARCH_COLUMN_MAP: dict[str, str] = {
     "hr_employees":    "hr_employees.full_name",
     "inventory_items": "inventory_items.item_name",
     "raw_materials":   "raw_materials.item_name",
+    "vendors":         "vendors.name",
+    "purchase_orders": "purchase_orders.item_name",
     "sale_records":    "sale_records.item_name",   # direct column — no JOIN
     "finance_entries": "finance_entries.description",
     "attendance_logs": "hr_employees.full_name",
@@ -146,6 +161,9 @@ _GROUNDING_COLUMNS: dict[str, list[str]] = {
     "production_batches": ["batch_id", "product_sku", "product_name", "quantity_to_produce",
                            "assigned_to_name", "deadline", "status", "notes", "created_at"],
     "bom_items": ["finished_product_sku", "raw_material_sku", "quantity_per_unit"],
+    "vendors": ["name", "contact_email", "contact_phone", "lead_time_days", "address", "is_active", "created_at"],
+    "purchase_orders": ["item_name", "vendor_name", "sku", "target_table", "quantity", "unit_cost",
+                        "total_cost", "status", "is_auto_generated", "expected_date", "created_at"],
 }
 
 # Per-sample cap — keeps the prompt bounded in tokens. Do not raise without reason.
@@ -257,24 +275,28 @@ def get_table_columns(engine: Engine, table_name: str) -> list[str]:
 # Proactive low-stock alerts
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_low_stock_alerts(db_session: Session) -> list[dict]:
-    """Return structured alert dicts for inventory items whose total quantity
-    across all batches is at or below their reorder_level.
+def get_low_stock_alerts(db_session: Session, target_table: str = "inventory_items") -> list[dict]:
+    """Return structured alert dicts for items whose total quantity across all batches
+    is at or below their reorder_level.
+
+    target_table selects the stock table: "inventory_items" (default) or
+    "raw_materials". Default keeps every existing caller unchanged.
 
     Returns unified schema: [{"type", "message", "severity"}]
     """
-    from database_agent import InventoryItem  # type: ignore[import]
+    from database_agent import InventoryItem, RawMaterial  # type: ignore[import]
+    Model = RawMaterial if target_table == "raw_materials" else InventoryItem
 
     try:
         results = db_session.exec(
             select(
-                InventoryItem.item_name,
-                func.sum(InventoryItem.quantity).label("total_qty"),
-                func.min(InventoryItem.reorder_level).label("reorder_level"),
+                Model.item_name,
+                func.sum(Model.quantity).label("total_qty"),
+                func.min(Model.reorder_level).label("reorder_level"),
             )
-            .group_by(InventoryItem.item_name)
+            .group_by(Model.item_name)
             .having(
-                func.sum(InventoryItem.quantity) <= func.min(InventoryItem.reorder_level)
+                func.sum(Model.quantity) <= func.min(Model.reorder_level)
             )
         ).all()
 
@@ -295,14 +317,18 @@ def get_low_stock_alerts(db_session: Session) -> list[dict]:
         return []
 
 
-def get_expiry_alerts(db_session: Session) -> list[dict]:
-    """Return structured alert dicts for inventory batches expiring within 7 days
-    or already expired.  Skips NULL expiry_date (non-perishables) and zero-qty rows.
+def get_expiry_alerts(db_session: Session, target_table: str = "inventory_items") -> list[dict]:
+    """Return structured alert dicts for stock batches expiring within 7 days or already
+    expired.  Skips NULL expiry_date (non-perishables) and zero-qty rows.
+
+    target_table selects the stock table: "inventory_items" (default) or
+    "raw_materials". Default keeps every existing caller unchanged.
 
     Returns unified schema: [{"type", "message", "severity"}]
     Sorted nearest expiry first (most urgent at the top).
     """
-    from database_agent import InventoryItem  # type: ignore[import]
+    from database_agent import InventoryItem, RawMaterial  # type: ignore[import]
+    Model = RawMaterial if target_table == "raw_materials" else InventoryItem
 
     try:
         today              = date.today()
@@ -310,11 +336,11 @@ def get_expiry_alerts(db_session: Session) -> list[dict]:
         warning_threshold  = today + timedelta(days=7)
 
         batches = db_session.exec(
-            select(InventoryItem)
-            .where(InventoryItem.expiry_date.is_not(None))   # type: ignore[union-attr]  # skip non-perishables
-            .where(InventoryItem.expiry_date <= warning_threshold)  # type: ignore[operator]
-            .where(InventoryItem.quantity > 0)               # skip depleted batches
-            .order_by(InventoryItem.expiry_date)             # type: ignore[arg-type]  # nearest expiry first
+            select(Model)
+            .where(Model.expiry_date.is_not(None))   # type: ignore[union-attr]  # skip non-perishables
+            .where(Model.expiry_date <= warning_threshold)  # type: ignore[operator]
+            .where(Model.quantity > 0)               # skip depleted batches
+            .order_by(Model.expiry_date)             # type: ignore[arg-type]  # nearest expiry first
         ).all()
 
         alerts: list[dict] = []
