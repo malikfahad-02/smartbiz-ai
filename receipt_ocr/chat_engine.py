@@ -64,6 +64,9 @@ _MODIFY_RE = re.compile(
     re.IGNORECASE,
 )
 _TABLE_PATTERNS: list[tuple[str, str]] = [
+    # raw_materials MUST be first so "raw material" matches before "inventory" and
+    # does not fall through to inventory_items.
+    (r"\b(raw\s+material|raw\s+materials|rawmaterial|material|materials|component|components)\b", "raw_materials"),
     (r"\b(inventory|stock|item|items|product|products|batch)\b", "inventory_items"),
     (r"\b(sale|sales|transaction|transactions|sold)\b",          "sale_records"),
     (r"\b(finance|financial|expense|income|revenue|profit|loss|p&l|p\s+and\s+l|ledger|budget)\b", "finance_entries"),
@@ -71,6 +74,8 @@ _TABLE_PATTERNS: list[tuple[str, str]] = [
     (r"\b(attendance|present|absent|absence|absences)\b",               "attendance_logs"),
     (r"\b(leave|leaves|vacation)\b",                             "leave_requests"),
     (r"\b(customer|customers|client|clients|buyer)\b",           "customers"),
+    (r"\b(vendor|vendors|supplier|suppliers)\b",                 "vendors"),
+    (r"\b(purchase\s+order|purchase\s+orders|po|pos|procurement)\b", "purchase_orders"),
 ]
 
 # Special action keywords
@@ -118,6 +123,22 @@ def _heuristic_read_route(user_input: str) -> dict | None:
             "intent": "read_db",
             "payload": {"special_action": "generate_pl", "month": month, "year": year},
         }
+
+    # "purchase order(s)" / "PO" / "POs" are READ nouns, but the word "purchase"
+    # trips _MODIFY_RE below. If there is a genuine read signal AND a purchase-order
+    # phrase, route the read here before the modify-bail. Write phrasings ("create a
+    # purchase order") have no read verb, so they still fall through to the LLM, which
+    # redirects PO writes to the Supply Chain page per the SUPPLY CHAIN MODULE rule.
+    if _READ_RE.search(ui) and re.search(r"\b(purchase\s+orders?|pos?|procurement)\b", ui_lower):
+        if "today" in ui_lower:
+            term = "today"
+        elif "this month" in ui_lower or "current month" in ui_lower:
+            term = "current_month"
+        elif "last month" in ui_lower or "previous month" in ui_lower:
+            term = "last_month"
+        else:
+            term = "all"
+        return {"intent": "read_db", "target_table": "purchase_orders", "search_term": term}
 
     if _MODIFY_RE.search(ui):
         return None  # Modify intent -- defer to modify heuristic
@@ -593,18 +614,65 @@ def _handle_casual_message(user_input: str) -> dict | None:
     if _NEED_HELP_RE.search(ui):
         return {
             "intent": "chat",
-            "response": (
-                "Of course, I'm here to help! \U0001f91c Here's what I can do for you:\n\n"
-                " **View Data** -- \"Show me today's sales\", \"List all inventory\"\n"
-                " **Add Records** -- \"Add 10 units of milk\", \"Add employee Sara\"\n"
-                " **Update Records** -- \"Update Fahad's salary to 20000\"\n"
-                " **Delete Records** -- \"Delete milk from inventory\"\n"
-                " **Reports** -- \"Run payroll\", \"Show me the P&L report\"\n\n"
-                "Just type what you need and I'll take care of it!"
-            ),
+            "response": _CAPABILITIES_TEXT,
         }
 
     return None
+
+
+# Full capability declaration shown when the user asks "what can you do".
+# Kept in sync with the modules the chat router supports (CHANGE 7).
+_CAPABILITIES_TEXT = (
+    "=== WHAT I CAN HELP YOU WITH ===\n\n"
+    "\U0001f4e6 INVENTORY (finished goods ready for sale)\n"
+    "  - Show all inventory / search by name\n"
+    "  - Add, update, or delete inventory items\n"
+    "  - Low stock alerts / items below reorder level\n"
+    "  - Total inventory value\n\n"
+    "\U0001f529 RAW MATERIALS (production inputs)\n"
+    "  - Show all raw materials / search by name or supplier\n"
+    "  - Add, update, or delete raw materials\n"
+    "  - Low stock raw materials\n"
+    "  - Raw materials by supplier\n"
+    "  NOTE: Say \"raw material\" clearly to avoid routing to Inventory by mistake.\n\n"
+    "\U0001f4b0 SALES\n"
+    "  - Show today's / this week's / this month's sales\n"
+    "  - Total revenue (any period)\n"
+    "  - Sales by product / top selling items\n"
+    "  - Record a new sale (via confirmation)\n\n"
+    "\U0001f4b5 FINANCE\n"
+    "  - Show expenses / revenue / all finance entries\n"
+    "  - Total expenses or revenue (any period)\n"
+    "  - Expense breakdown by category\n"
+    "  - Run Profit & Loss report for any month\n\n"
+    "\U0001f465 HR / EMPLOYEES\n"
+    "  - List all employees / search by name\n"
+    "  - Add, update, or deactivate employees\n"
+    "  - Total payroll / salary summary\n\n"
+    "\U0001f4cb ATTENDANCE\n"
+    "  - Today's attendance (full roster with status)\n"
+    "  - Attendance for a specific date\n"
+    "  - Absent / late / on leave employees this week or month\n"
+    "  - Mark attendance (via confirmation)\n\n"
+    "\U0001f3ed PRODUCTION (read + create via confirmation)\n"
+    "  - Create production batch (\"Assign [name] to build [qty] [product] by [date]\")\n"
+    "  - Show all batches / batch status\n"
+    "  - Status updates must be done on the Production page.\n\n"
+    "\U0001f69a SUPPLY CHAIN (read-only reporting)\n"
+    "  - Show all vendors / purchase orders\n"
+    "  - Draft / sent / received PO lists\n"
+    "  - PO count and spend by period\n"
+    "  NOTE: Creating vendors, POs, approving, or marking received must be done\n"
+    "  on the Supply Chain page — these trigger automated inventory restocking.\n\n"
+    "\U0001f4ca REPORTS\n"
+    "  - Profit & Loss for any month (\"P&L for June 2026\")\n"
+    "  - Top selling products\n"
+    "  - Expense breakdown\n\n"
+    "❌ WHAT I CANNOT DO\n"
+    "  - Create/approve/receive purchase orders (use Supply Chain page)\n"
+    "  - Mark production batches ASSEMBLING/QC/FINISHED (use Production page)\n"
+    "  - Modify database schema, drop tables, or truncate data"
+)
 
 
 def _extract_json(raw: str) -> dict | None:
@@ -756,10 +824,53 @@ ENTITY RECOGNITION AND NORMALIZATION RULES:
    - "attendance" / "check-in" → attendance_logs
    - "leave" / "leaves" / "time off" → leave_requests
    - "customers" / "clients" / "buyers" → customers
-   - "vendors" / "suppliers" / "supplier" → vendors
-   - "purchase orders" / "POs" / "PO" / "purchase order" → purchase_orders
-   - "raw materials" / "raw material" / "materials" → raw_materials
+   - "raw material" / "raw materials" / "materials" / "components" → raw_materials
+     NOTE: When a user says "raw material", "material", or "component", ALWAYS use
+     raw_materials. NEVER use inventory_items for raw material queries. These are
+     SEPARATE tables with different fields (raw_materials has supplier, lead_time_days,
+     material_grade; inventory_items has batch_number, expiry_date).
+   - "vendor" / "vendors" / "supplier" / "suppliers" → vendors
+   - "purchase order" / "PO" / "procurement" → purchase_orders
+   - "supply chain" / "SCM" → (no single table — see SUPPLY CHAIN MODULE rules below)
    - "profile" / "account" / "my account" / "about me" / "user" → users
+
+=====================================
+INVENTORY vs RAW MATERIALS — CRITICAL DISAMBIGUATION RULE
+=====================================
+This system has TWO separate inventory tables. You MUST route to the correct one.
+
+inventory_items:
+  Purpose: Finished goods ready for SALE to customers
+  Key fields: item_name, sku, quantity, unit_cost, reorder_level, batch_number, expiry_date
+  User signals: "inventory", "stock", "products", "items for sale", "finished goods",
+                "what we sell", "sellable products"
+
+raw_materials:
+  Purpose: Raw inputs used in PRODUCTION / MANUFACTURING
+  Key fields: item_name, sku, quantity, unit_cost, reorder_level, batch_number,
+              expiry_date, supplier, lead_time_days, material_grade
+  User signals: "raw material", "raw materials", "materials", "components",
+                "production inputs", "what we use to build", "manufacturing stock"
+
+DISAMBIGUATION RULES (apply in order, never skip):
+  1. If the user says "raw material", "material", "component", or any synonym
+     from the raw_materials synonym list → ALWAYS use target_table: "raw_materials"
+  2. If the user says "inventory", "stock", "product", "item" WITHOUT qualifying
+     with "raw" → ALWAYS use target_table: "inventory_items"
+  3. If genuinely ambiguous (no qualifying word) and context does not clarify
+     → ask ONE clarifying question: "Should I look in Inventory (finished goods
+       ready for sale) or Raw Material Inventory (production inputs)?"
+  4. NEVER default ambiguous queries to inventory_items — the clarifying question
+     is always better than silently searching the wrong table.
+
+ADD/UPDATE operations follow the same rule:
+  "add Steel Pipe as raw material" → INSERT into raw_materials
+  "add Samsung Phone to inventory" → INSERT into inventory_items
+  "update price of Battery" → if Battery exists in raw_materials, update raw_materials;
+                                if in inventory_items, update inventory_items;
+                                if ambiguous, ask the user which table to update.
+
+=====================================
 
 DATE AND TIME QUERY RULES:
 Use EXACTLY these string values for "search_term" or "date_range" fields:
@@ -857,6 +968,34 @@ When the user asks "which X has the most/highest/lowest/fewest Y":
                  "filters": {{"date_range": "this_year"}}, "limit": 1}}
 
 QUERY PATTERN RULES:
+=== RAW MATERIALS MODULE ===
+- "show all raw materials" / "list materials" / "show components"
+  → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "all"}}
+- "show raw material [name]" / "find material [name]"
+  → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "[name]"}}
+- "low stock raw materials" / "raw materials below reorder level"
+  → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "all",
+      "payload": {{"action": "SELECT", "target_table": "raw_materials",
+                  "special_filter": "below_reorder_level"}}}}
+- "total raw material value" / "raw material inventory value"
+  → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "all",
+      "payload": {{"action": "COMPUTED_AGGREGATE", "target_table": "raw_materials",
+                  "expressions": [{{"fn": "SUM", "col": "unit_cost", "alias": "total_value"}}]}}}}
+- "add [name] as raw material" / "add [name] to raw materials"
+  → {{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "raw_materials",
+      "data": {{"item_name": "[name]", "sku": null, "quantity": null, "unit_cost": null,
+               "supplier": null, "lead_time_days": null, "material_grade": null}}}}}}
+- "update raw material [name]" / "change [name] price in raw materials"
+  → {{"intent": "modify_db", "payload": {{"action": "UPDATE", "target_table": "raw_materials",
+      "conditions": {{"item_name": "[name]"}}, "new_data": {{"<field>": <value>}}}}}}
+- "delete raw material [name]" / "remove [name] from raw materials"
+  → {{"intent": "modify_db", "payload": {{"action": "DELETE", "target_table": "raw_materials",
+      "data": {{"item_name": "[name]"}}}}}}
+- "raw materials by supplier"
+  → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "all",
+      "payload": {{"action": "GROUP_BY", "target_table": "raw_materials",
+                  "group_by_col": "supplier", "aggregate_fn": "COUNT", "aggregate_col": "item_id"}}}}
+
 === INVENTORY MODULE ===
 - "show all inventory" / "list products"
   → {{"intent": "read_db", "target_table": "inventory_items", "search_term": "all"}}
@@ -970,6 +1109,53 @@ YOU MUST filter by entry_type whenever the user asks about only one type.
                   "group_by_col": "expense_category", "aggregate_fn": "SUM", "aggregate_col": "amount",
                   "filters": {{"entry_type": "EXPENSE"}}}}}}
 
+=== SUPPLY CHAIN MODULE ===
+IMPORTANT: Supply chain data is READ-ONLY via the chat AI. Creating, approving,
+or marking purchase orders as received must be done through the Supply Chain page
+UI — these operations involve multi-step automation (inventory restocking, finance
+entries, vendor notifications) that the AI cannot safely execute as a direct DB write.
+If the user asks to CREATE, APPROVE, or RECEIVE a PO via chat, respond with:
+  {{"intent": "chat", "response": "Purchase order management requires the Supply
+  Chain page for safety — creating, approving, or receiving a PO triggers automatic
+  inventory restocking and finance recording. Please use the Supply Chain section
+  in the sidebar to manage purchase orders."}}
+
+What the AI CAN do (read-only reporting):
+- "show all vendors" / "list suppliers"
+  → {{"intent": "read_db", "target_table": "vendors", "search_term": "all"}}
+- "show vendor [name]" / "find supplier [name]"
+  → {{"intent": "read_db", "target_table": "vendors", "search_term": "[name]"}}
+- "show all purchase orders" / "list POs" / "procurement orders"
+  → {{"intent": "read_db", "target_table": "purchase_orders", "search_term": "all"}}
+- "show draft purchase orders" / "pending POs" / "POs awaiting approval"
+  → {{"intent": "read_db", "target_table": "purchase_orders", "search_term": "all",
+      "payload": {{"action": "SELECT", "target_table": "purchase_orders",
+                  "filters": {{"status": "DRAFT"}}}}}}
+- "show overdue purchase orders" / "late POs"
+  → {{"intent": "read_db", "target_table": "purchase_orders", "search_term": "all",
+      "payload": {{"action": "SELECT", "target_table": "purchase_orders",
+                  "filters": {{"status": "SENT"}}}}}}
+- "purchase orders from [vendor name]"
+  → {{"intent": "read_db", "target_table": "purchase_orders",
+      "search_term": "[vendor name]"}}
+- "how many POs this month" / "PO count this month"
+  → {{"intent": "read_db", "target_table": "purchase_orders", "search_term": "current_month",
+      "payload": {{"action": "AGGREGATE", "target_table": "purchase_orders",
+                  "aggregate_fn": "COUNT", "aggregate_col": "po_id",
+                  "filters": {{"date_range": "current_month"}}}}}}
+- "total procurement spend this month"
+  → {{"intent": "read_db", "target_table": "purchase_orders", "search_term": "current_month",
+      "payload": {{"action": "COMPUTED_AGGREGATE", "target_table": "purchase_orders",
+                  "expressions": [{{"fn": "SUM", "col": "unit_cost", "alias": "total_spend"}}],
+                  "filters": {{"date_range": "current_month", "status": "RECEIVED"}}}}}}
+
+What the AI CANNOT do (redirect to UI):
+  - Create a vendor → "Use the Supply Chain page → Vendors tab → + Add Vendor button."
+  - Create a purchase order → "Use the Supply Chain page → Purchase Orders tab → New PO button."
+  - Approve/send a PO → "Use the Approve button on the draft PO in the Purchase Orders tab."
+  - Mark a PO as received → "Use the Mark Received button — this auto-restocks inventory."
+  - Run auto-reorder → "Use the Supply Chain page → Overview tab → AI handles daily reorder automatically at 08:00."
+
 === USERS / PROFILE MODULE ===
 - "show my profile" / "my account" / "about me"
   → {{"intent": "read_db", "target_table": "users", "search_term": "<user name or all>"}}
@@ -1024,6 +1210,35 @@ Table: leave_requests
 
 Table: customers
   Columns: id (PK), full_name, email, phone, address, company_name
+
+Table: raw_materials
+  INSERT/UPDATE keys: item_name (str), sku (str), quantity (int),
+    unit_cost (float), reorder_level (int), batch_number (str),
+    expiry_date (date YYYY-MM-DD), supplier (str), lead_time_days (int),
+    material_grade (str)
+  Never send: item_id (PK), created_at
+  IMPORTANT: This is NOT inventory_items. Raw materials are production inputs,
+  not finished goods. Always route raw material queries here, never to inventory_items.
+
+Table: vendors
+  READ-ONLY via chat AI (use Supply Chain page UI for writes)
+  Columns: vendor_id (PK), name, contact_person, phone, email, address,
+           category, lead_time_days, is_default, is_active, created_at
+  Search by: name, category
+  Never generate INSERT/UPDATE/DELETE payloads for this table.
+  If user asks to add/edit a vendor, return a chat response directing them to
+  the Supply Chain page.
+
+Table: purchase_orders
+  READ-ONLY via chat AI (use Supply Chain page UI for writes)
+  Columns: po_id (PK), vendor_id (FK), vendor_name, item_sku, item_name,
+           quantity_ordered, unit_cost, status (DRAFT/SENT/RECEIVED/CANCELLED),
+           auto_generated, expected_delivery, received_at, created_by_name,
+           notes, created_at
+  Search by: item_name, vendor_name, status
+  Never generate INSERT/UPDATE/DELETE payloads for this table.
+  If user asks to create/approve/receive a PO, return a chat response directing
+  them to the Supply Chain page.
 
 === SCHEMA PROTECTION (HIGHEST PRIORITY — overrides all other rules) ===
 If the user attempts to DROP, DELETE TABLE, TRUNCATE, ALTER TABLE, or any

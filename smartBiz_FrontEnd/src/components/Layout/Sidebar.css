@@ -158,6 +158,36 @@
   padding: 10px;
 }
 
+/* Collapsible groups (Inventories, HR) */
+.sidebar-group {
+  display: flex;
+  flex-direction: column;
+}
+
+/* The group header toggles open/closed — it is not a navigable link, so its
+   label is dimmed to read as a section, not a page. */
+.sidebar-group-header .sidebar-link-label {
+  color: #888780;
+}
+
+.sidebar-group-header:hover .sidebar-link-label {
+  color: var(--text-primary);
+}
+
+.sidebar-group-chevron {
+  width: 14px;
+  height: 14px;
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+/* Child links sit slightly more indented than top-level items. They keep the
+   exact same active/hover treatment as every other .sidebar-link. */
+.sidebar-sublink {
+  padding-left: 26px;
+}
+
 /* Footer */
 .sidebar-footer {
   padding: var(--space-sm);

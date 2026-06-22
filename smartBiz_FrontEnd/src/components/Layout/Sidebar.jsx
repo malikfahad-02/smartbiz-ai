@@ -1,3 +1,4 @@
+import { useState, useEffect } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import {
   HiOutlineHome,
@@ -11,6 +12,7 @@ import {
   HiOutlineCpuChip,
   HiOutlineChevronLeft,
   HiOutlineChevronRight,
+  HiOutlineChevronDown,
   HiOutlineArrowRightOnRectangle,
   HiOutlineClipboardDocumentCheck,
   HiOutlineWrenchScrewdriver,
@@ -25,20 +27,72 @@ const navItems = [
   { path: '/receipts', label: 'Receipt Scanner', icon: HiOutlineDocumentText },
   { path: '/chat', label: 'Chat Assistant', icon: HiOutlineChatBubbleLeftRight },
   { divider: true, label: 'ERP Modules' },
-  { path: '/raw-materials', label: 'Raw Materials', icon: HiOutlineBeaker },
+  {
+    group: 'inventories',
+    label: 'Inventories',
+    icon: HiOutlineCube,
+    children: [
+      { path: '/inventory', label: 'Inventory', icon: HiOutlineCube },
+      { path: '/raw-materials', label: 'Raw Materials', icon: HiOutlineBeaker },
+    ],
+  },
   { path: '/supply-chain', label: 'Supply Chain', icon: HiOutlineTruck },
   { path: '/production', label: 'Production', icon: HiOutlineWrenchScrewdriver },
-  { path: '/inventory', label: 'Inventory', icon: HiOutlineCube },
   { path: '/sales', label: 'Sales', icon: HiOutlineShoppingCart },
+  {
+    group: 'hr',
+    label: 'HR',
+    icon: HiOutlineUsers,
+    children: [
+      { path: '/hr', label: 'Employees', icon: HiOutlineUsers },
+      { path: '/attendance', label: 'Attendance', icon: HiOutlineClipboardDocumentCheck },
+    ],
+  },
   { path: '/finance', label: 'Finance', icon: HiOutlineBanknotes },
-  { path: '/hr', label: 'HR', icon: HiOutlineUsers },
-  { path: '/attendance', label: 'Attendance', icon: HiOutlineClipboardDocumentCheck },
   { path: '/customers', label: 'Customers', icon: HiOutlineUserGroup },
 ];
 
 export default function Sidebar({ collapsed, onToggle }) {
   const logout = useAuthStore((s) => s.logout);
   const location = useLocation();
+
+  // Both groups default to expanded on load.
+  const [inventoriesOpen, setInventoriesOpen] = useState(true);
+  const [hrOpen, setHrOpen] = useState(true);
+
+  const openState = { inventories: inventoriesOpen, hr: hrOpen };
+  const openSetters = { inventories: setInventoriesOpen, hr: setHrOpen };
+
+  // Auto-expand the group that owns the current route (e.g. deep-linking to
+  // /raw-materials should reveal the Inventories group).
+  useEffect(() => {
+    const p = location.pathname;
+    if (p === '/inventory' || p === '/raw-materials') setInventoriesOpen(true);
+    if (p === '/hr' || p === '/employees' || p === '/attendance') setHrOpen(true);
+  }, [location.pathname]);
+
+  const isPathActive = (path) =>
+    location.pathname === path ||
+    (path !== '/' && location.pathname.startsWith(path));
+
+  // Renders a normal navigable link. `extraClass` lets a group child carry the
+  // extra-indent style without inventing a new active/hover treatment.
+  const renderLeaf = (item, extraClass = '') => {
+    const Icon = item.icon;
+    const isActive = isPathActive(item.path);
+    return (
+      <NavLink
+        key={item.path}
+        to={item.path}
+        className={`sidebar-link ${extraClass} ${isActive ? 'active' : ''}`.trim()}
+        title={collapsed ? item.label : ''}
+      >
+        <div className="sidebar-link-indicator" />
+        <Icon className="sidebar-link-icon" />
+        {!collapsed && <span className="sidebar-link-label">{item.label}</span>}
+      </NavLink>
+    );
+  };
 
   return (
     <aside className={`sidebar ${collapsed ? 'sidebar-collapsed' : ''}`}>
@@ -68,22 +122,34 @@ export default function Sidebar({ collapsed, onToggle }) {
             );
           }
 
-          const Icon = item.icon;
-          const isActive = location.pathname === item.path ||
-            (item.path !== '/' && location.pathname.startsWith(item.path));
+          if (item.group) {
+            // Collapsed rail has no room for a header + chevron — show the
+            // group's children as plain icon links instead.
+            if (collapsed) {
+              return item.children.map((child) => renderLeaf(child));
+            }
 
-          return (
-            <NavLink
-              key={item.path}
-              to={item.path}
-              className={`sidebar-link ${isActive ? 'active' : ''}`}
-              title={collapsed ? item.label : ''}
-            >
-              <div className="sidebar-link-indicator" />
-              <Icon className="sidebar-link-icon" />
-              {!collapsed && <span className="sidebar-link-label">{item.label}</span>}
-            </NavLink>
-          );
+            const open = openState[item.group];
+            const Icon = item.icon;
+            const Chevron = open ? HiOutlineChevronDown : HiOutlineChevronRight;
+            return (
+              <div key={item.group} className="sidebar-group">
+                <button
+                  type="button"
+                  className="sidebar-link sidebar-group-header"
+                  onClick={() => openSetters[item.group]((v) => !v)}
+                  aria-expanded={open}
+                >
+                  <Icon className="sidebar-link-icon" />
+                  <span className="sidebar-link-label">{item.label}</span>
+                  <Chevron className="sidebar-group-chevron" />
+                </button>
+                {open && item.children.map((child) => renderLeaf(child, 'sidebar-sublink'))}
+              </div>
+            );
+          }
+
+          return renderLeaf(item);
         })}
       </nav>
 
