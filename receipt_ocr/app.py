@@ -242,6 +242,9 @@ CHAT_SCHEMAS: dict = {
     "production_batches": ["batch_id", "product_sku", "product_name", "quantity_to_produce",
                            "assigned_to_name", "deadline", "status", "notes", "created_at"],
     "bom_items": ["finished_product_sku", "raw_material_sku", "quantity_per_unit"],
+    "vendors": ["name", "contact_email", "contact_phone", "lead_time_days", "address", "is_active", "created_at"],
+    "purchase_orders": ["item_name", "vendor_name", "sku", "target_table", "quantity", "unit_cost",
+                        "total_cost", "status", "is_auto_generated", "expected_date", "created_at"],
 }
 
 

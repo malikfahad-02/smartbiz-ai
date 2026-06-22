@@ -16,6 +16,8 @@ psycopg2-binary>=2.9.0
 sqlmodel>=0.0.14
 # pgvector — VECTOR column type + psycopg2 adapter for the chat_memories memory layer
 pgvector>=0.2.5
+# APScheduler — background auto-reorder job for the Supply Chain module
+apscheduler>=3.10
 # LangChain and LLM
 langchain>=0.0.350
 langchain-openai>=0.1.0

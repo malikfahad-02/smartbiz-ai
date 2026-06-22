@@ -15,6 +15,7 @@ import {
   HiOutlineClipboardDocumentCheck,
   HiOutlineWrenchScrewdriver,
   HiOutlineBeaker,
+  HiOutlineTruck,
 } from 'react-icons/hi2';
 import useAuthStore from '@/stores/authStore';
 import './Sidebar.css';
@@ -25,6 +26,7 @@ const navItems = [
   { path: '/chat', label: 'Chat Assistant', icon: HiOutlineChatBubbleLeftRight },
   { divider: true, label: 'ERP Modules' },
   { path: '/raw-materials', label: 'Raw Materials', icon: HiOutlineBeaker },
+  { path: '/supply-chain', label: 'Supply Chain', icon: HiOutlineTruck },
   { path: '/production', label: 'Production', icon: HiOutlineWrenchScrewdriver },
   { path: '/inventory', label: 'Inventory', icon: HiOutlineCube },
   { path: '/sales', label: 'Sales', icon: HiOutlineShoppingCart },

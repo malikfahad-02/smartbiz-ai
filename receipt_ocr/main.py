@@ -50,6 +50,7 @@ from finance_service import generate_profit_and_loss, get_top_products
 from admin_service import get_approved_leaves, update_user_profile, change_user_password
 from auth_middleware import create_access_token, get_current_user, require_admin
 import production_service
+import scm_service
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,38 @@ async def lifespan(application: FastAPI):
         logger.info("Live grounding cache primed at startup.")
     except Exception as exc:  # noqa: BLE001
         logger.warning("Live cache prime at startup failed (continuing): %s", exc)
+
+    # Supply-chain auto-reorder background job. Fully guarded: a scheduler failure
+    # (e.g. bad timezone) must NOT crash startup — the app runs without it.
+    application.state.scheduler = None
+    try:
+        from apscheduler.schedulers.background import BackgroundScheduler
+        from apscheduler.triggers.interval import IntervalTrigger
+        scheduler = BackgroundScheduler(timezone="UTC")  # explicit tz — avoids tzlocal issues
+        scheduler.add_job(
+            scm_service.run_auto_reorder,   # the job itself never raises
+            trigger=IntervalTrigger(hours=24),
+            id="scm_auto_reorder",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.start()
+        application.state.scheduler = scheduler
+        logger.info("Auto-reorder scheduler started (every 24h).")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Auto-reorder scheduler failed to start (continuing without it): %s", exc)
+
     yield
+
+    # Clean shutdown of the scheduler.
+    scheduler = getattr(application.state, "scheduler", None)
+    if scheduler is not None:
+        try:
+            scheduler.shutdown(wait=False)
+            logger.info("Auto-reorder scheduler shut down.")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Scheduler shutdown error (ignored): %s", exc)
     logger.info("SmartBiz AI API shutting down.")
 
 
@@ -1124,3 +1156,119 @@ def production_bom_create(body: BOMItemCreate, current_user: dict = Depends(requ
 def production_bom_delete(bom_id: int, current_user: dict = Depends(require_admin)):
     """Delete a BOM rule (blocked if an active batch uses its product). Admin only."""
     return production_service.delete_bom_item(bom_id)
+
+
+# ============================================================================
+# Supply Chain Management (vendors + purchase orders + auto-reorder)
+# ============================================================================
+
+class VendorCreate(BaseModel):
+    name: str
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    lead_time_days: int = 7
+    address: str | None = None
+    notes: str | None = None
+
+
+class PurchaseOrderCreate(BaseModel):
+    item_name: str
+    quantity: int
+    unit_cost: float
+    vendor_id: int | None = None
+    sku: str | None = None
+    target_table: str = "inventory_items"  # inventory_items | raw_materials
+    expected_date: str | None = None       # ISO date "YYYY-MM-DD"
+    notes: str | None = None
+
+
+class POStatusUpdate(BaseModel):
+    status: str
+
+
+@app.get("/api/scm/kpis")
+def scm_kpis(current_user: dict = Depends(get_current_user)):
+    """Header KPIs for the Supply Chain page."""
+    return _ok(scm_service.get_scm_kpis())
+
+
+@app.get("/api/scm/vendors")
+def scm_vendors(active_only: bool = False, current_user: dict = Depends(get_current_user)):
+    """List vendors, optionally only active ones."""
+    return _ok(scm_service.get_all_vendors(active_only=active_only))
+
+
+@app.get("/api/scm/vendors/{vendor_id}")
+def scm_vendor_detail(vendor_id: int, current_user: dict = Depends(get_current_user)):
+    return _ok(scm_service.get_vendor_by_id(vendor_id))
+
+
+@app.post("/api/scm/vendors")
+def scm_vendor_create(body: VendorCreate, current_user: dict = Depends(get_current_user)):
+    """Create a vendor. name required; lead_time_days must be >= 1."""
+    return _ok(scm_service.create_vendor(
+        name=body.name,
+        contact_email=body.contact_email,
+        contact_phone=body.contact_phone,
+        lead_time_days=body.lead_time_days,
+        address=body.address,
+        notes=body.notes,
+    ))
+
+
+@app.get("/api/scm/purchase-orders")
+def scm_purchase_orders(status: str = "", current_user: dict = Depends(get_current_user)):
+    """List purchase orders, optionally filtered by status."""
+    return _ok(scm_service.get_all_purchase_orders(status_filter=status or None))
+
+
+@app.get("/api/scm/purchase-orders/{po_id}")
+def scm_po_detail(po_id: int, current_user: dict = Depends(get_current_user)):
+    return _ok(scm_service.get_purchase_order_by_id(po_id))
+
+
+@app.post("/api/scm/purchase-orders")
+def scm_po_create(body: PurchaseOrderCreate, current_user: dict = Depends(get_current_user)):
+    """Create a purchase order (DRAFT). created_by comes from the JWT."""
+    expected = None
+    if body.expected_date:
+        try:
+            expected = date.fromisoformat(body.expected_date.strip()[:10])
+        except ValueError:
+            raise HTTPException(status_code=422, detail="expected_date must be an ISO date (YYYY-MM-DD).")
+    return _ok(scm_service.create_purchase_order(
+        item_name=body.item_name,
+        quantity=body.quantity,
+        unit_cost=body.unit_cost,
+        vendor_id=body.vendor_id,
+        sku=body.sku,
+        target_table=body.target_table,
+        expected_date=expected,
+        notes=body.notes,
+        is_auto_generated=False,
+        created_by_id=int(current_user["sub"]),
+    ))
+
+
+@app.patch("/api/scm/purchase-orders/{po_id}/status")
+def scm_po_status(po_id: int, body: POStatusUpdate, current_user: dict = Depends(require_admin)):
+    """Advance a PO's status. RECEIVED triggers the restock + finance automation. Admin only."""
+    new_status = (body.status or "").strip().upper()
+    if new_status not in ("SENT", "RECEIVED", "CANCELLED"):
+        raise HTTPException(
+            status_code=422,
+            detail="status must be one of SENT, RECEIVED, CANCELLED.",
+        )
+    return _ok(scm_service.update_po_status(po_id, new_status))
+
+
+@app.get("/api/scm/forecast")
+def scm_forecast(current_user: dict = Depends(get_current_user)):
+    """Reorder forecast — items at/below reorder level with a suggested order qty."""
+    return _ok(scm_service.get_reorder_forecast())
+
+
+@app.post("/api/scm/auto-reorder")
+def scm_auto_reorder(current_user: dict = Depends(require_admin)):
+    """Manually trigger the auto-reorder scan (same job the scheduler runs). Admin only."""
+    return _ok(scm_service.run_auto_reorder())

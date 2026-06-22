@@ -756,6 +756,9 @@ ENTITY RECOGNITION AND NORMALIZATION RULES:
    - "attendance" / "check-in" → attendance_logs
    - "leave" / "leaves" / "time off" → leave_requests
    - "customers" / "clients" / "buyers" → customers
+   - "vendors" / "suppliers" / "supplier" → vendors
+   - "purchase orders" / "POs" / "PO" / "purchase order" → purchase_orders
+   - "raw materials" / "raw material" / "materials" → raw_materials
    - "profile" / "account" / "my account" / "about me" / "user" → users
 
 DATE AND TIME QUERY RULES:
