@@ -18,6 +18,7 @@ import {
   HiOutlineWrenchScrewdriver,
   HiOutlineBeaker,
   HiOutlineTruck,
+  HiOutlineShieldCheck,
 } from 'react-icons/hi2';
 import useAuthStore from '@/stores/authStore';
 import './Sidebar.css';
@@ -50,18 +51,30 @@ const navItems = [
   },
   { path: '/finance', label: 'Finance', icon: HiOutlineBanknotes },
   { path: '/customers', label: 'Customers', icon: HiOutlineUserGroup },
+  {
+    group: 'admin',
+    label: 'Admin',
+    icon: HiOutlineShieldCheck,
+    adminOnly: true,
+    children: [
+      { path: '/audit-log', label: 'Audit Log', icon: HiOutlineShieldCheck },
+    ],
+  },
 ];
 
 export default function Sidebar({ collapsed, onToggle }) {
   const logout = useAuthStore((s) => s.logout);
+  const user = useAuthStore((s) => s.user);
+  const isAdmin = user?.role === 'Admin';
   const location = useLocation();
 
-  // Both groups default to expanded on load.
+  // Groups default to expanded on load.
   const [inventoriesOpen, setInventoriesOpen] = useState(true);
   const [hrOpen, setHrOpen] = useState(true);
+  const [adminOpen, setAdminOpen] = useState(true);
 
-  const openState = { inventories: inventoriesOpen, hr: hrOpen };
-  const openSetters = { inventories: setInventoriesOpen, hr: setHrOpen };
+  const openState = { inventories: inventoriesOpen, hr: hrOpen, admin: adminOpen };
+  const openSetters = { inventories: setInventoriesOpen, hr: setHrOpen, admin: setAdminOpen };
 
   // Auto-expand the group that owns the current route (e.g. deep-linking to
   // /raw-materials should reveal the Inventories group).
@@ -112,6 +125,9 @@ export default function Sidebar({ collapsed, onToggle }) {
       {/* Navigation */}
       <nav className="sidebar-nav">
         {navItems.map((item, index) => {
+          // Admin-only entries (e.g. the Audit Log group) are hidden for non-admins.
+          if (item.adminOnly && !isAdmin) return null;
+
           if (item.divider) {
             return !collapsed ? (
               <div key={index} className="sidebar-divider">

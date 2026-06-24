@@ -404,3 +404,15 @@ export async function getScmForecast() {
 export async function runAutoReorder() {
   return request('/api/scm/auto-reorder', { method: 'POST' });
 }
+
+/** GET /api/audit-log  (admin only) — immutable audit trail with filters */
+export async function getAuditLog({ module = '', action = '', userId = 0, dateRange = 'this_week', limit = 100 } = {}) {
+  const params = new URLSearchParams();
+  if (module) params.set('module', module);
+  if (action) params.set('action', action);
+  if (userId) params.set('user_id', String(userId));
+  if (dateRange) params.set('date_range', dateRange);
+  if (limit) params.set('limit', String(limit));
+  const q = params.toString();
+  return request(`/api/audit-log${q ? `?${q}` : ''}`);
+}

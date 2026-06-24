@@ -45,7 +45,8 @@ except ImportError:
 # Third-party — ORM layer
 # ──────────────────────────────────────────────────────────────────────────────
 from sqlmodel import Field, Session, SQLModel, create_engine, select, col
-from sqlalchemy import UniqueConstraint, CheckConstraint
+from sqlalchemy import UniqueConstraint, CheckConstraint, Column
+from sqlalchemy.dialects.postgresql import JSONB
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Third-party — LLM inference client
@@ -77,6 +78,11 @@ class InventoryItem(SQLModel, table=True):
     """Inventory domain — tracks stock levels, unit costs, and batch lifecycle."""
 
     __tablename__: ClassVar[str] = "inventory_items"  # type: ignore[assignment]  # explicit table name avoids surprises
+    __table_args__ = (
+        CheckConstraint("quantity >= 0", name="ck_inventory_items_quantity_non_negative"),
+        CheckConstraint("unit_cost >= 0", name="ck_inventory_items_unit_cost_non_negative"),
+        CheckConstraint("reorder_level >= 0", name="ck_inventory_items_reorder_level_non_negative"),
+    )
 
     item_id: Optional[int] = Field(default=None, primary_key=True)
     item_name: str = Field(index=True)
@@ -138,6 +144,12 @@ class SaleRecord(SQLModel, table=True):
     """Sales domain — individual sale transactions."""
 
     __tablename__: ClassVar[str] = "sale_records"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint("quantity_sold > 0", name="ck_sale_records_quantity_sold_positive"),
+        CheckConstraint("unit_price >= 0", name="ck_sale_records_unit_price_non_negative"),
+        CheckConstraint("discount_applied >= 0", name="ck_sale_records_discount_non_negative"),
+        CheckConstraint("tax_rate >= 0 AND tax_rate <= 100", name="ck_sale_records_tax_rate_range"),
+    )
 
     sale_id: Optional[int] = Field(default=None, primary_key=True)
     item_id: Optional[int] = Field(default=None, foreign_key="inventory_items.item_id")
@@ -160,6 +172,13 @@ class FinanceEntry(SQLModel, table=True):
     """Finance domain — income / expense ledger entries."""
 
     __tablename__: ClassVar[str] = "finance_entries"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint(
+            "entry_type IN ('REVENUE', 'EXPENSE')",
+            name="ck_finance_entries_entry_type",
+        ),
+        CheckConstraint("amount >= 0", name="ck_finance_entries_amount_non_negative"),
+    )
 
     entry_id: Optional[int] = Field(default=None, primary_key=True)
     entry_type: str  # "REVENUE" | "EXPENSE"
@@ -174,6 +193,13 @@ class HREmployee(SQLModel, table=True):
     """HR domain — employee master records."""
 
     __tablename__: ClassVar[str] = "hr_employees"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint("salary >= 0", name="ck_hr_employees_salary_non_negative"),
+        CheckConstraint(
+            "base_salary IS NULL OR base_salary >= 0",
+            name="ck_hr_employees_base_salary_non_negative",
+        ),
+    )
 
     employee_id: Optional[int] = Field(default=None, primary_key=True)
     full_name: str
@@ -188,6 +214,12 @@ class AttendanceLog(SQLModel, table=True):
     """HR domain — attendance records used for payroll deductions."""
 
     __tablename__: ClassVar[str] = "attendance_logs"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('Present', 'Absent', 'Late', 'Leave')",
+            name="ck_attendance_logs_status",
+        ),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     employee_id: int = Field(foreign_key="hr_employees.employee_id", index=True)
@@ -200,6 +232,16 @@ class LeaveRequest(SQLModel, table=True):
     """HR domain — leave requests used for payroll deductions."""
 
     __tablename__: ClassVar[str] = "leave_requests"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('Pending', 'Approved', 'Rejected')",
+            name="ck_leave_requests_status",
+        ),
+        CheckConstraint(
+            "end_date >= start_date",
+            name="ck_leave_requests_dates",
+        ),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     employee_id: int = Field(foreign_key="hr_employees.employee_id", index=True)
@@ -260,6 +302,12 @@ class ChatMessage(SQLModel, table=True):
     """Persistent chat message for conversation history with automatic TTL."""
 
     __tablename__: ClassVar[str] = "chat_messages"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('user', 'assistant')",
+            name="ck_chat_messages_role",
+        ),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     session_id: str = Field(default="default_user", index=True)
@@ -300,6 +348,70 @@ def cleanup_old_chats(db_session: Session) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# §1d  Audit Trail — immutable, append-only log of financial / inventory / HR writes
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class AuditLog(SQLModel, table=True):
+    """Immutable audit trail for all financial and HR operations.
+
+    Every write that touches money, inventory, or HR appends one row here.
+    Rows are NEVER updated or deleted — this table is append-only by design.
+    The before_state and after_state columns capture the full row snapshot
+    as JSONB so any discrepancy can be reconstructed exactly.
+    """
+
+    __tablename__: ClassVar[str] = "audit_log"  # type: ignore[assignment]
+
+    id:           Optional[int]  = Field(default=None, primary_key=True)
+    user_id:      Optional[int]  = Field(default=None)      # FK to users.id (soft ref — no FK constraint so audit survives user deletion)
+    user_name:    Optional[str]  = Field(default=None)      # denormalized at write time
+    action:       str                                        # see AuditAction constants below
+    module:       str            = Field(default="system")  # 'inventory', 'sales', 'finance', 'hr', 'production', 'scm'
+    target_table: Optional[str]  = Field(default=None)      # actual DB table name
+    target_id:    Optional[int]  = Field(default=None)      # PK of the affected row
+    description:  Optional[str]  = Field(default=None)      # human-readable summary
+    before_state: Optional[dict] = Field(default=None, sa_column=Column(JSONB))
+    after_state:  Optional[dict] = Field(default=None, sa_column=Column(JSONB))
+    ip_address:   Optional[str]  = Field(default=None)
+    created_at:   datetime       = Field(default_factory=local_now)
+
+
+class AuditAction:
+    """Canonical action names used in audit_log.action column.
+    Never use raw strings — always reference these constants."""
+    # Inventory
+    INVENTORY_ADD           = "INVENTORY_ADD"
+    INVENTORY_UPDATE        = "INVENTORY_UPDATE"
+    INVENTORY_DEDUCT_FIFO   = "INVENTORY_DEDUCT_FIFO"
+    INVENTORY_DELETE        = "INVENTORY_DELETE"
+    # Sales
+    SALE_RECORDED           = "SALE_RECORDED"
+    # Finance
+    FINANCE_ENTRY_CREATED   = "FINANCE_ENTRY_CREATED"
+    # HR
+    EMPLOYEE_CREATED        = "EMPLOYEE_CREATED"
+    EMPLOYEE_UPDATED        = "EMPLOYEE_UPDATED"
+    EMPLOYEE_DEACTIVATED    = "EMPLOYEE_DEACTIVATED"
+    ATTENDANCE_MARKED       = "ATTENDANCE_MARKED"
+    LEAVE_REQUESTED         = "LEAVE_REQUESTED"
+    LEAVE_STATUS_CHANGED    = "LEAVE_STATUS_CHANGED"
+    PAYROLL_RUN             = "PAYROLL_RUN"
+    # Production
+    BATCH_CREATED           = "BATCH_CREATED"
+    BATCH_STATUS_CHANGED    = "BATCH_STATUS_CHANGED"
+    BATCH_FINISHED          = "BATCH_FINISHED"
+    # Supply Chain
+    VENDOR_CREATED          = "VENDOR_CREATED"
+    VENDOR_UPDATED          = "VENDOR_UPDATED"
+    PO_CREATED              = "PO_CREATED"
+    PO_STATUS_CHANGED       = "PO_STATUS_CHANGED"
+    PO_RECEIVED             = "PO_RECEIVED"
+    # Auth
+    USER_APPROVED           = "USER_APPROVED"
+    USER_CREATED            = "USER_CREATED"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # §1c  Production / Manufacturing Domain — Bill of Materials + Production Batches
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -314,7 +426,13 @@ class BOMItem(SQLModel, table=True):
     """
 
     __tablename__: ClassVar[str] = "bom_items"  # type: ignore[assignment]
-    __table_args__ = (UniqueConstraint("finished_product_sku", "raw_material_sku"),)
+    __table_args__ = (
+        UniqueConstraint("finished_product_sku", "raw_material_sku"),
+        CheckConstraint(
+            "quantity_per_unit > 0",
+            name="ck_bom_items_quantity_per_unit_positive",
+        ),
+    )
 
     bom_id: Optional[int] = Field(default=None, primary_key=True)
     finished_product_sku: str = Field(index=True)
@@ -482,6 +600,225 @@ def init_db() -> None:
         conn.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS ix_purchase_orders_is_auto_generated "
             "ON purchase_orders (is_auto_generated)"
+        )
+
+        # ═══════════════════════════════════════════════════════════════════════
+        # Data-integrity CHECK constraints on existing tables.
+        # create_all() only applies __table_args__ to NEW tables, so for tables
+        # that already exist these constraints must be added via ALTER TABLE.
+        # SAFETY: every constraint is preceded by a data-repair UPDATE so the
+        # ALTER never fails on pre-existing bad rows (a failure here would make
+        # the server unbootable). Repairs ALWAYS run before the matching ALTER.
+        # ═══════════════════════════════════════════════════════════════════════
+
+        # ─── Data repair before constraint additions ─────────────────────────────
+        # Repair finance_entries: fix any "Income" rows left from the old bug
+        conn.exec_driver_sql(
+            "UPDATE finance_entries SET entry_type = 'REVENUE' WHERE entry_type NOT IN ('REVENUE', 'EXPENSE')"
+        )
+        # Repair finance_entries: fix any negative amounts (set to absolute value)
+        conn.exec_driver_sql(
+            "UPDATE finance_entries SET amount = ABS(amount) WHERE amount < 0"
+        )
+        # Repair sale_records: fix any zero or negative quantity_sold
+        conn.exec_driver_sql(
+            "UPDATE sale_records SET quantity_sold = 1 WHERE quantity_sold <= 0"
+        )
+        # Repair sale_records: fix any negative prices or discounts
+        conn.exec_driver_sql(
+            "UPDATE sale_records SET unit_price = 0 WHERE unit_price < 0"
+        )
+        conn.exec_driver_sql(
+            "UPDATE sale_records SET discount_applied = 0 WHERE discount_applied < 0"
+        )
+        conn.exec_driver_sql(
+            "UPDATE sale_records SET tax_rate = 0 WHERE tax_rate < 0"
+        )
+        conn.exec_driver_sql(
+            "UPDATE sale_records SET tax_rate = 100 WHERE tax_rate > 100"
+        )
+        # Repair inventory_items: fix any negative quantities or costs
+        conn.exec_driver_sql(
+            "UPDATE inventory_items SET quantity = 0 WHERE quantity < 0"
+        )
+        conn.exec_driver_sql(
+            "UPDATE inventory_items SET unit_cost = 0 WHERE unit_cost < 0"
+        )
+        conn.exec_driver_sql(
+            "UPDATE inventory_items SET reorder_level = 0 WHERE reorder_level < 0"
+        )
+        # Repair hr_employees: fix any negative salaries
+        conn.exec_driver_sql(
+            "UPDATE hr_employees SET salary = 0 WHERE salary < 0"
+        )
+        conn.exec_driver_sql(
+            "UPDATE hr_employees SET base_salary = 0 WHERE base_salary IS NOT NULL AND base_salary < 0"
+        )
+        # Repair attendance_logs: fix any non-standard status values
+        conn.exec_driver_sql(
+            "UPDATE attendance_logs SET status = 'Present' "
+            "WHERE status NOT IN ('Present', 'Absent', 'Late', 'Leave')"
+        )
+        # Repair leave_requests: fix any non-standard status values
+        conn.exec_driver_sql(
+            "UPDATE leave_requests SET status = 'Pending' "
+            "WHERE status NOT IN ('Pending', 'Approved', 'Rejected')"
+        )
+        # Repair leave_requests: fix backwards date ranges
+        conn.exec_driver_sql(
+            "UPDATE leave_requests SET end_date = start_date WHERE end_date < start_date"
+        )
+        # Repair bom_items: fix any zero or negative quantity_per_unit
+        conn.exec_driver_sql(
+            "UPDATE bom_items SET quantity_per_unit = 1 WHERE quantity_per_unit <= 0"
+        )
+        # Repair chat_messages: fix any non-standard role values
+        conn.exec_driver_sql(
+            "UPDATE chat_messages SET role = 'user' WHERE role NOT IN ('user', 'assistant')"
+        )
+
+        # ─── Add constraints to existing tables (safe — data is clean above) ──────
+        # finance_entries — entry_type enum
+        conn.exec_driver_sql(
+            "ALTER TABLE finance_entries DROP CONSTRAINT IF EXISTS ck_finance_entries_entry_type"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE finance_entries ADD CONSTRAINT ck_finance_entries_entry_type "
+            "CHECK (entry_type IN ('REVENUE', 'EXPENSE'))"
+        )
+        # finance_entries — amount non-negative
+        conn.exec_driver_sql(
+            "ALTER TABLE finance_entries DROP CONSTRAINT IF EXISTS ck_finance_entries_amount_non_negative"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE finance_entries ADD CONSTRAINT ck_finance_entries_amount_non_negative "
+            "CHECK (amount >= 0)"
+        )
+        # sale_records — quantity_sold positive
+        conn.exec_driver_sql(
+            "ALTER TABLE sale_records DROP CONSTRAINT IF EXISTS ck_sale_records_quantity_sold_positive"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE sale_records ADD CONSTRAINT ck_sale_records_quantity_sold_positive "
+            "CHECK (quantity_sold > 0)"
+        )
+        # sale_records — unit_price non-negative
+        conn.exec_driver_sql(
+            "ALTER TABLE sale_records DROP CONSTRAINT IF EXISTS ck_sale_records_unit_price_non_negative"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE sale_records ADD CONSTRAINT ck_sale_records_unit_price_non_negative "
+            "CHECK (unit_price >= 0)"
+        )
+        # sale_records — discount non-negative
+        conn.exec_driver_sql(
+            "ALTER TABLE sale_records DROP CONSTRAINT IF EXISTS ck_sale_records_discount_non_negative"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE sale_records ADD CONSTRAINT ck_sale_records_discount_non_negative "
+            "CHECK (discount_applied >= 0)"
+        )
+        # sale_records — tax_rate range
+        conn.exec_driver_sql(
+            "ALTER TABLE sale_records DROP CONSTRAINT IF EXISTS ck_sale_records_tax_rate_range"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE sale_records ADD CONSTRAINT ck_sale_records_tax_rate_range "
+            "CHECK (tax_rate >= 0 AND tax_rate <= 100)"
+        )
+        # inventory_items — quantity non-negative
+        conn.exec_driver_sql(
+            "ALTER TABLE inventory_items DROP CONSTRAINT IF EXISTS ck_inventory_items_quantity_non_negative"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE inventory_items ADD CONSTRAINT ck_inventory_items_quantity_non_negative "
+            "CHECK (quantity >= 0)"
+        )
+        # inventory_items — unit_cost non-negative
+        conn.exec_driver_sql(
+            "ALTER TABLE inventory_items DROP CONSTRAINT IF EXISTS ck_inventory_items_unit_cost_non_negative"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE inventory_items ADD CONSTRAINT ck_inventory_items_unit_cost_non_negative "
+            "CHECK (unit_cost >= 0)"
+        )
+        # inventory_items — reorder_level non-negative
+        conn.exec_driver_sql(
+            "ALTER TABLE inventory_items DROP CONSTRAINT IF EXISTS ck_inventory_items_reorder_level_non_negative"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE inventory_items ADD CONSTRAINT ck_inventory_items_reorder_level_non_negative "
+            "CHECK (reorder_level >= 0)"
+        )
+        # hr_employees — salary non-negative
+        conn.exec_driver_sql(
+            "ALTER TABLE hr_employees DROP CONSTRAINT IF EXISTS ck_hr_employees_salary_non_negative"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE hr_employees ADD CONSTRAINT ck_hr_employees_salary_non_negative "
+            "CHECK (salary >= 0)"
+        )
+        # hr_employees — base_salary non-negative (nullable)
+        conn.exec_driver_sql(
+            "ALTER TABLE hr_employees DROP CONSTRAINT IF EXISTS ck_hr_employees_base_salary_non_negative"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE hr_employees ADD CONSTRAINT ck_hr_employees_base_salary_non_negative "
+            "CHECK (base_salary IS NULL OR base_salary >= 0)"
+        )
+        # attendance_logs — status enum
+        conn.exec_driver_sql(
+            "ALTER TABLE attendance_logs DROP CONSTRAINT IF EXISTS ck_attendance_logs_status"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE attendance_logs ADD CONSTRAINT ck_attendance_logs_status "
+            "CHECK (status IN ('Present', 'Absent', 'Late', 'Leave'))"
+        )
+        # leave_requests — status enum
+        conn.exec_driver_sql(
+            "ALTER TABLE leave_requests DROP CONSTRAINT IF EXISTS ck_leave_requests_status"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE leave_requests ADD CONSTRAINT ck_leave_requests_status "
+            "CHECK (status IN ('Pending', 'Approved', 'Rejected'))"
+        )
+        # leave_requests — date range validity
+        conn.exec_driver_sql(
+            "ALTER TABLE leave_requests DROP CONSTRAINT IF EXISTS ck_leave_requests_dates"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE leave_requests ADD CONSTRAINT ck_leave_requests_dates "
+            "CHECK (end_date >= start_date)"
+        )
+        # bom_items — quantity_per_unit positive
+        conn.exec_driver_sql(
+            "ALTER TABLE bom_items DROP CONSTRAINT IF EXISTS ck_bom_items_quantity_per_unit_positive"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE bom_items ADD CONSTRAINT ck_bom_items_quantity_per_unit_positive "
+            "CHECK (quantity_per_unit > 0)"
+        )
+        # chat_messages — role enum
+        conn.exec_driver_sql(
+            "ALTER TABLE chat_messages DROP CONSTRAINT IF EXISTS ck_chat_messages_role"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE chat_messages ADD CONSTRAINT ck_chat_messages_role "
+            "CHECK (role IN ('user', 'assistant'))"
+        )
+
+        # audit_log — indexes for fast filtering by action / user / table / time
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_audit_log_action ON audit_log (action)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_audit_log_user_id ON audit_log (user_id)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_audit_log_target_table ON audit_log (target_table)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_audit_log_created_at ON audit_log (created_at)"
         )
 
 

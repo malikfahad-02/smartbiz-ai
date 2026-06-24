@@ -55,6 +55,7 @@ ALLOWED_TABLES: set[str] = {
     "bom_items",
     "vendors",
     "purchase_orders",
+    "audit_log",
 }
 
 # Columns that must never appear in read query output (security)

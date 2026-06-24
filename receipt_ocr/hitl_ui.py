@@ -61,6 +61,74 @@ def _clean_data(target_table: str, action: str, data: dict) -> dict:
     return cleaned
 
 
+def _validate_business_rules(target_table: str, action: str, data: dict) -> str | None:
+    """Return an error message string if *data* violates a business rule, else None.
+
+    This runs BEFORE any DB write so the HITL confirmation modal shows a clean,
+    readable message instead of a raw PostgreSQL CHECK-constraint error. It mirrors
+    the database constraints added in database_agent.py — defence in depth, not a
+    replacement. Numeric parses are guarded: a value that cannot be coerced is left
+    for the type-cast / DB layer to reject with its own message.
+    """
+    if action.upper() == "DELETE":
+        return None  # DELETEs don't carry data to validate
+
+    def _num(value: Any) -> float | None:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    if target_table == "finance_entries":
+        entry_type = data.get("entry_type")
+        if entry_type and entry_type not in ("REVENUE", "EXPENSE"):
+            return f"entry_type must be 'REVENUE' or 'EXPENSE', got: '{entry_type}'"
+        amount = _num(data.get("amount"))
+        if amount is not None and amount < 0:
+            return "Finance entry amount cannot be negative."
+
+    if target_table == "sale_records":
+        qty = _num(data.get("quantity_sold"))
+        if qty is not None and qty <= 0:
+            return "Sale quantity must be greater than zero."
+        tax = _num(data.get("tax_rate"))
+        if tax is not None and not (0 <= tax <= 100):
+            return "Tax rate must be between 0 and 100."
+        discount = _num(data.get("discount_applied"))
+        if discount is not None and discount < 0:
+            return "Discount cannot be negative."
+
+    if target_table in ("inventory_items", "raw_materials"):
+        qty = _num(data.get("quantity"))
+        if qty is not None and qty < 0:
+            return "Inventory quantity cannot be negative."
+        cost = _num(data.get("unit_cost"))
+        if cost is not None and cost < 0:
+            return "Unit cost cannot be negative."
+
+    if target_table == "hr_employees":
+        salary = _num(data.get("salary"))
+        if salary is not None and salary < 0:
+            return "Salary cannot be negative."
+
+    if target_table == "attendance_logs":
+        status = data.get("status")
+        if status and status not in ("Present", "Absent", "Late", "Leave"):
+            return f"Attendance status must be Present, Absent, Late, or Leave. Got: '{status}'"
+
+    if target_table == "leave_requests":
+        status = data.get("status")
+        if status and status not in ("Pending", "Approved", "Rejected"):
+            return f"Leave status must be Pending, Approved, or Rejected. Got: '{status}'"
+
+    if target_table == "bom_items":
+        qty = _num(data.get("quantity_per_unit"))
+        if qty is not None and qty <= 0:
+            return "BOM quantity per unit must be greater than zero."
+
+    return None  # All checks passed
+
+
 def validate_action_payload(payload: list | dict) -> dict:
     """Validate and clean an action payload from the frontend.
 
@@ -120,6 +188,11 @@ def validate_action_payload(payload: list | dict) -> dict:
             cleaned_new_data = _clean_data(
                 action["target_table"], action["action"], action.get("new_data", {})
             )
+            rule_error = _validate_business_rules(
+                action["target_table"], action["action"], cleaned_new_data
+            )
+            if rule_error:
+                return {"ok": False, "message": rule_error}
             cleaned_actions.append({
                 "action": action["action"],
                 "target_table": action["target_table"],
@@ -131,6 +204,11 @@ def validate_action_payload(payload: list | dict) -> dict:
             cleaned_data = _clean_data(
                 action["target_table"], action["action"], action.get("data", {})
             )
+            rule_error = _validate_business_rules(
+                action["target_table"], action["action"], cleaned_data
+            )
+            if rule_error:
+                return {"ok": False, "message": rule_error}
             cleaned_actions.append({
                 "action": action["action"],
                 "target_table": action["target_table"],
