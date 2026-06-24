@@ -37,6 +37,8 @@ from database_agent import (
     ProductionBatch,
 )
 from database_execution import _deduct_inventory_fifo, execute_inventory_upsert
+from database_agent import AuditAction
+import audit_service
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +203,19 @@ def create_batch(
         session.refresh(batch)
         logger.info("Production batch #%s created: %sx %s",
                     batch.batch_id, quantity_to_produce, product.item_name)
+        audit_service.write_audit(
+            action       = AuditAction.BATCH_CREATED,
+            module       = "production",
+            target_table = "production_batches",
+            target_id    = batch.batch_id,
+            description  = f"Production batch created: {batch.quantity_to_produce}x '{batch.product_name}' assigned to {batch.assigned_to_name or 'unassigned'} deadline={batch.deadline}",
+            after_state  = {
+                "batch_id": batch.batch_id, "product_sku": batch.product_sku,
+                "product_name": batch.product_name, "quantity_to_produce": batch.quantity_to_produce,
+                "assigned_to_name": batch.assigned_to_name, "deadline": str(batch.deadline) if batch.deadline else None,
+                "status": batch.status, "created_by_name": batch.created_by_name,
+            },
+        )  # No session param — batch is already committed here.
         return _serialize_batch(batch, today)
 
 
@@ -243,10 +258,20 @@ def update_batch_status(batch_id: int, new_status: str) -> dict:
 
         # ── Non-FINISHED transitions: simple status update ──────────────────
         if new_status != "FINISHED":
+            before_status = batch.status        # capture BEFORE mutating
             batch.status = new_status
             session.add(batch)
             session.commit()
             logger.info("Production batch #%s status: → %s", batch_id, new_status)
+            audit_service.write_audit(
+                action       = AuditAction.BATCH_STATUS_CHANGED,
+                module       = "production",
+                target_table = "production_batches",
+                target_id    = batch_id,
+                description  = f"Production batch #{batch_id} status: {before_status} → {new_status}",
+                before_state = {"batch_id": batch_id, "status": before_status},
+                after_state  = {"batch_id": batch_id, "status": new_status},
+            )  # already committed → fire-and-forget
             return {"success": True, "batch_id": batch_id, "new_status": new_status}
 
         # ── FINISHED transition: atomic inventory automation ────────────────
@@ -334,8 +359,18 @@ def update_batch_status(batch_id: int, new_status: str) -> dict:
                 ),
                 entry_date=local_now(),
             ))
+            # Audit the production-cost EXPENSE (atomic with the commit below).
+            audit_service.write_audit(
+                action       = AuditAction.FINANCE_ENTRY_CREATED,
+                module       = "finance",
+                target_table = "finance_entries",
+                description  = f"Production cost (EXPENSE) {total_raw_cost:.2f} for batch #{batch_id}: {batch.quantity_to_produce}x {batch.product_name}",
+                after_state  = {"entry_type": "EXPENSE", "amount": total_raw_cost, "source": "production_finished", "batch_id": batch_id},
+                session      = session,
+            )
 
             # Finalize the batch.
+            before_status = batch.status        # capture BEFORE mutating
             batch.status = "FINISHED"
             batch.finished_at = local_now()
             session.add(batch)
@@ -344,6 +379,34 @@ def update_batch_status(batch_id: int, new_status: str) -> dict:
             logger.info(
                 "Production batch #%s FINISHED: +%s %s, raw cost %.2f",
                 batch_id, batch.quantity_to_produce, batch.product_name, total_raw_cost,
+            )
+            # Audit the status transition + the FINISHED-automation summary
+            # (post-commit → fire-and-forget). The INVENTORY_DEDUCT_FIFO rows for
+            # each raw material and the finished-goods INVENTORY_ADD/UPDATE row were
+            # already written into the committed transaction above.
+            audit_service.write_audit(
+                action       = AuditAction.BATCH_FINISHED,
+                module       = "production",
+                target_table = "production_batches",
+                target_id    = batch_id,
+                description  = f"Production batch #{batch_id} status: {before_status} → FINISHED",
+                before_state = {"batch_id": batch_id, "status": before_status},
+                after_state  = {"batch_id": batch_id, "status": "FINISHED", "finished_at": batch.finished_at.isoformat() if batch.finished_at else None},
+            )
+            audit_service.write_audit(
+                action       = AuditAction.BATCH_FINISHED,
+                module       = "production",
+                target_table = "production_batches",
+                target_id    = batch_id,
+                description  = f"FINISHED automation: {batch.quantity_to_produce}x '{batch.product_name}' produced. Raw materials deducted: {[c['sku'] for c in consumed]}. Production cost: {total_raw_cost:.2f}",
+                after_state  = {
+                    "batch_id": batch_id,
+                    "product_name": batch.product_name,
+                    "quantity_produced": batch.quantity_to_produce,
+                    "raw_materials_consumed": [{"sku": c["sku"], "quantity_consumed": c["quantity_deducted"]} for c in consumed],
+                    "production_cost": total_raw_cost,
+                    "finished_at": batch.finished_at.isoformat() if batch.finished_at else None,
+                },
             )
             return {
                 "success": True,

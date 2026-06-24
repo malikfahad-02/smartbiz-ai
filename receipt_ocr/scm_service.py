@@ -35,6 +35,8 @@ from database_agent import (
     RawMaterial,
 )
 from database_execution import execute_inventory_upsert, _refresh_grounding_cache
+from database_agent import AuditAction
+import audit_service
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +145,16 @@ def create_vendor(
         session.commit()
         session.refresh(vendor)
         logger.info("Vendor #%s created: %s", vendor.vendor_id, vendor.name)
+        audit_service.write_audit(
+            action="VENDOR_CREATED", module="scm", target_table="vendors",
+            target_id=vendor.vendor_id,
+            description=f"Vendor created: '{vendor.name}' lead_time={vendor.lead_time_days}d email={vendor.contact_email or '—'}",
+            after_state={
+                "vendor_id": vendor.vendor_id, "name": vendor.name,
+                "contact_email": vendor.contact_email, "contact_phone": vendor.contact_phone,
+                "lead_time_days": vendor.lead_time_days, "is_active": vendor.is_active,
+            },
+        )  # already committed → fire-and-forget
         return _vendor_to_dict(vendor)
 
 
@@ -220,6 +232,16 @@ def create_purchase_order(
         session.refresh(po)
         logger.info("PO #%s created: %sx %s (%s)", po.po_id, qty, po.item_name,
                     "auto" if is_auto_generated else "manual")
+        audit_service.write_audit(
+            action="PO_CREATED", module="scm", target_table="purchase_orders",
+            target_id=po.po_id,
+            description=f"PO #{po.po_id} created: {po.quantity}x '{po.item_name}' from '{po.vendor_name or 'no vendor'}' auto_generated={po.is_auto_generated}",
+            after_state={
+                "po_id": po.po_id, "item_name": po.item_name, "sku": po.sku,
+                "quantity": po.quantity, "unit_cost": po.unit_cost, "total_cost": po.total_cost,
+                "vendor_name": po.vendor_name, "is_auto_generated": po.is_auto_generated, "status": po.status,
+            },
+        )  # already committed → fire-and-forget
         return _po_to_dict(po)
 
 
@@ -259,13 +281,22 @@ def update_po_status(po_id: int, new_status: str) -> dict:
 
         # ── Non-RECEIVED transitions: simple status update ──────────────────
         if new_status != "RECEIVED":
+            before_status = po.status           # capture BEFORE mutating
             po.status = new_status
             session.add(po)
             session.commit()
             logger.info("PO #%s status: → %s", po_id, new_status)
+            audit_service.write_audit(
+                action="PO_STATUS_CHANGED", module="scm", target_table="purchase_orders",
+                target_id=po_id,
+                description=f"PO #{po_id} status: {before_status} → {new_status}",
+                before_state={"po_id": po_id, "status": before_status},
+                after_state={"po_id": po_id, "status": new_status},
+            )  # already committed → fire-and-forget
             return {"success": True, "po_id": po_id, "new_status": new_status}
 
         # ── RECEIVED transition: atomic restock + finance, rollback on failure ──
+        before_status = po.status               # capture BEFORE mutating
         try:
             target_table = po.target_table if po.target_table in _RESTOCK_TABLES else "inventory_items"
 
@@ -282,16 +313,26 @@ def update_po_status(po_id: int, new_status: str) -> dict:
             if not upsert["ok"]:
                 raise HTTPException(status_code=422, detail=upsert["message"])
 
+            _procurement_cost = round(float(po.total_cost or 0.0), 2)
             session.add(FinanceEntry(
                 entry_type="EXPENSE",
                 expense_category="Procurement",
-                amount=round(float(po.total_cost or 0.0), 2),
+                amount=_procurement_cost,
                 description=(
                     f"PO #{po_id} received: {po.quantity}x {po.item_name}"
                     + (f" from {po.vendor_name}" if po.vendor_name else "")
                 ),
                 entry_date=local_now(),
             ))
+            # Audit the procurement EXPENSE (atomic with the commit below). The
+            # INVENTORY_ADD/UPDATE row from execute_inventory_upsert was already
+            # added to this same session.
+            audit_service.write_audit(
+                action="FINANCE_ENTRY_CREATED", module="finance", target_table="finance_entries",
+                description=f"Procurement EXPENSE {_procurement_cost:.2f} for PO #{po_id}: {po.quantity}x {po.item_name}",
+                after_state={"entry_type": "EXPENSE", "amount": _procurement_cost, "source": "po_received", "po_id": po_id},
+                session=session,
+            )
 
             po.status = "RECEIVED"
             po.received_at = local_now()
@@ -302,6 +343,24 @@ def update_po_status(po_id: int, new_status: str) -> dict:
             _refresh_grounding_cache(target_table)
             logger.info("PO #%s RECEIVED: +%s %s into %s, expense %.2f",
                         po_id, po.quantity, po.item_name, target_table, po.total_cost)
+            # Audit the transition + the RECEIVED-automation summary (post-commit).
+            audit_service.write_audit(
+                action="PO_STATUS_CHANGED", module="scm", target_table="purchase_orders",
+                target_id=po_id,
+                description=f"PO #{po_id} status: {before_status} → RECEIVED",
+                before_state={"po_id": po_id, "status": before_status},
+                after_state={"po_id": po_id, "status": "RECEIVED", "received_at": po.received_at.isoformat() if po.received_at else None},
+            )
+            audit_service.write_audit(
+                action="PO_RECEIVED", module="scm", target_table="purchase_orders", target_id=po_id,
+                description=f"PO received: {po.quantity}x '{po.item_name}' from '{po.vendor_name or 'no vendor'}' restocked to {target_table}. Cost: {_procurement_cost:.2f}",
+                after_state={
+                    "po_id": po_id, "sku": po.sku, "item_name": po.item_name,
+                    "quantity_received": po.quantity, "unit_cost": po.unit_cost,
+                    "vendor_name": po.vendor_name, "total_cost": _procurement_cost,
+                    "target_table": target_table, "inventory_restocked": True, "finance_entry_created": True,
+                },
+            )
             return {
                 "success": True,
                 "po_id": po_id,
@@ -421,6 +480,19 @@ def run_auto_reorder() -> dict:
                         created_at=local_now(),
                     )
                     session.add(po)
+                    # System-generated PO (no request user) → user_id/user_name stay None
+                    # ("System" in the UI). Description flags auto_generated=True. Atomic
+                    # with the single commit below; never raises.
+                    audit_service.write_audit(
+                        action="PO_CREATED", module="scm", target_table="purchase_orders",
+                        description=f"Auto-reorder DRAFT PO: {needed}x '{po.item_name}' (auto_generated=True, low stock)",
+                        after_state={
+                            "item_name": po.item_name, "sku": po.sku, "quantity": needed,
+                            "unit_cost": po.unit_cost, "total_cost": po.total_cost,
+                            "vendor_name": po.vendor_name, "is_auto_generated": True, "status": "DRAFT",
+                        },
+                        session=session,
+                    )
                     covered_skus.add(item["sku"])
                     covered_names.add(item["item_name"].strip().lower())
                     created += 1

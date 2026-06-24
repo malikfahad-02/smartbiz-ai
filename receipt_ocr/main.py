@@ -51,6 +51,10 @@ from admin_service import get_approved_leaves, update_user_profile, change_user_
 from auth_middleware import create_access_token, get_current_user, require_admin
 import production_service
 import scm_service
+import audit_service
+from database_agent import AuditLog
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request as StarletteRequest
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +135,47 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ============================================================================
+# Audit context middleware — makes the current user available to service-layer
+# functions (which never receive current_user directly) so their audit rows are
+# attributed correctly. Decodes the JWT best-effort; it does NOT enforce auth
+# (the route's Depends(get_current_user) still does that).
+# ============================================================================
+
+class AuditContextMiddleware(BaseHTTPMiddleware):
+    """Sets user context in audit_service at the start of every request and
+    clears it at the end, so service functions that don't receive current_user
+    can still attribute their audit rows to the right user."""
+
+    async def dispatch(self, request: StarletteRequest, call_next):
+        user_id = None
+        user_name = None
+        try:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.startswith("Bearer "):
+                token = auth_header[7:]
+                from jose import jwt as jose_jwt
+                from auth_middleware import SECRET_KEY, ALGORITHM
+                payload = jose_jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+                user_id   = int(payload.get("sub", 0)) or None
+                user_name = payload.get("name")
+        except Exception:
+            pass  # Unauthenticated / bad token — user context simply stays None.
+
+        ip = request.client.host if request.client else None
+        audit_service.set_request_context(user_id, user_name, ip)
+
+        try:
+            response = await call_next(request)
+        finally:
+            audit_service.clear_request_context()
+
+        return response
+
+
+app.add_middleware(AuditContextMiddleware)
 
 
 # ============================================================================
@@ -251,6 +296,16 @@ async def chat(body: ChatRequest, current_user: dict = Depends(get_current_user)
                         year=year,
                         db_session=payroll_session,
                     )
+                audit_service.write_audit(
+                    action=audit_service.AuditAction.PAYROLL_RUN, module="hr",
+                    description=f"Payroll run: month={month} year={year} by '{current_user.get('name')}'",
+                    after_state={
+                        "month": month, "year": year,
+                        "run_by": current_user.get("name"), "run_by_id": current_user.get("sub"),
+                        "total_payroll": payroll_result.get("total_payroll"),
+                        "employee_count": payroll_result.get("employee_count"),
+                    },
+                )
                 result = {
                     "intent": "read_db",
                     "response": payroll_result["markdown"],                    "file_url": payroll_result.get("file_url"),                    "table_data": {
@@ -570,10 +625,59 @@ async def approve_user(user_id: int, current_user: dict = Depends(require_admin)
         if not user:
             raise HTTPException(status_code=404, detail="User not found.")
         user.is_approved = True
+        audit_service.write_audit(
+            action=audit_service.AuditAction.USER_APPROVED, module="auth", target_table="users",
+            target_id=user_id,
+            description=f"User approved: '{user.name}' ({user.email}) approved by '{current_user.get('name')}'",
+            after_state={"user_id": user_id, "name": user.name, "email": user.email, "approved_by": current_user.get("name")},
+            session=session,
+        )
         session.commit()
         return _ok({"message": f"User '{user.name}' has been approved."})
 
 
+# ============================================================================
+# GET /api/audit-log  — immutable audit trail (Admin only, read-only)
+# ============================================================================
+
+@app.get("/api/audit-log")
+async def get_audit_log(
+    module:     str = "",
+    action:     str = "",
+    user_id:    int = 0,
+    date_range: str = "this_week",
+    limit:      int = 100,
+    current_user: dict = Depends(require_admin),
+):
+    """Return audit log entries (newest first). Admin only. Read-only — there is
+    no update or delete route for audit_log by design (append-only)."""
+    from datetime import timedelta
+    now = local_now()
+    # Resolve date_range → inclusive lower bound (None = no lower bound).
+    if date_range == "today":
+        cutoff = datetime(now.year, now.month, now.day)
+    elif date_range == "yesterday":
+        cutoff = datetime(now.year, now.month, now.day) - timedelta(days=1)
+    elif date_range in ("this_week", "current_week"):
+        cutoff = datetime(now.year, now.month, now.day) - timedelta(days=now.weekday())
+    elif date_range in ("this_month", "current_month"):
+        cutoff = datetime(now.year, now.month, 1)
+    else:  # "all" or unrecognized → no lower bound
+        cutoff = None
+
+    with get_session() as session:
+        query = select(AuditLog).order_by(col(AuditLog.created_at).desc())
+        if module:
+            query = query.where(AuditLog.module == module)
+        if action:
+            query = query.where(AuditLog.action == action)
+        if user_id:
+            query = query.where(AuditLog.user_id == user_id)
+        if cutoff is not None:
+            query = query.where(AuditLog.created_at >= cutoff)
+        query = query.limit(max(1, min(int(limit or 100), 500)))
+        rows = session.exec(query).all()
+        return _ok([_serialize_row(r.dict()) for r in rows])
 
 
 # ============================================================================

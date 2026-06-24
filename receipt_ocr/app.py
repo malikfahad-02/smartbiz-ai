@@ -489,6 +489,57 @@ def _build_production_pending(result: dict) -> dict:
     }
 
 
+# Per-table human-friendly fallback used when a read returns zero rows and the LLM
+# did not supply an "empty_response". Better than a blank table or "No records found".
+_EMPTY_RESULT_FALLBACKS: dict[str, str] = {
+    "production_batches": "No production batches found for that query.",
+    "purchase_orders": "No purchase orders found matching that query.",
+    "vendors": "No vendors found. Add suppliers from the Supply Chain page.",
+    "raw_materials": "No raw materials found for that query.",
+    "inventory_items": "No inventory items found matching that query.",
+    "sale_records": "No sales found for that time period.",
+    "finance_entries": "No finance entries found for that query.",
+    "hr_employees": "No employees found matching that query.",
+    "attendance_logs": "No attendance records found for that query.",
+    "leave_requests": "No leave requests found matching that criteria.",
+    "customers": "No customers found. Customers are added automatically during sales.",
+    "bom_items": "No BOM rules found for that product.",
+    "chat_messages": "No chat history found.",
+}
+
+
+def _read_result_is_empty(table_data) -> bool:
+    """True when a read_db result carries no rows (None, empty dict-rows, or []).
+
+    Aggregates that return a scalar row (e.g. COUNT = 0) keep one row, so they are
+    NOT treated as empty — "0" is a legitimate answer to "how many".
+    """
+    if table_data is None:
+        return True
+    if isinstance(table_data, dict):
+        return not table_data.get("rows")
+    if isinstance(table_data, list):
+        return len(table_data) == 0
+    return False
+
+
+def _empty_read_response(result: dict, table: str) -> dict:
+    """Build a natural chat response for an empty read, preferring the LLM's
+    own "empty_response" sentence, then a per-table fallback."""
+    empty_msg = result.get("empty_response")
+    if not empty_msg:
+        empty_msg = _EMPTY_RESULT_FALLBACKS.get(
+            table,
+            "Nothing found for that query. Try rephrasing or check if any data has been added yet.",
+        )
+    return {
+        "intent": "chat",
+        "response": empty_msg,
+        "payload": None,
+        "target_table": None,
+    }
+
+
 def handle_chat(user_input: str, history: list[dict], db_session=None, session_id=None) -> dict:
     """Process a natural-language chat message, then opportunistically remember it.
 
@@ -617,6 +668,9 @@ def _dispatch_chat(user_input: str, history: list[dict], db_session=None, timing
             "SELECT", "AGGREGATE", "GROUP_BY", "COMPUTED_AGGREGATE"
         }:
             adv_result = execute_advanced_query(payload, db_session)
+            # Empty result → return a natural chat reply instead of a blank table.
+            if _read_result_is_empty(adv_result.get("table_data")):
+                return _empty_read_response(result, payload.get("target_table", ""))
             return {
                 "intent":       "read_db",
                 "response":     adv_result.get("response", "Query executed."),
@@ -628,6 +682,9 @@ def _dispatch_chat(user_input: str, history: list[dict], db_session=None, timing
         table = result.get("target_table", "")
         term = result.get("search_term", "all")
         db_result = execute_read_db(engine, table, term)
+        # Empty result → return a natural chat reply instead of a blank table.
+        if _read_result_is_empty(db_result.get("table_data")):
+            return _empty_read_response(result, table)
         return {
             "intent":       "read_db",
             "response":     db_result["response"],

@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlmodel import Session, col, select
 from sqlalchemy import func, asc
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, IntegrityError
 from sqlalchemy.sql.expression import nulls_last
 
 from database_agent import (
@@ -34,9 +34,66 @@ from database_agent import (
     AttendanceLog,
     LeaveRequest,
     Customer,
+    AuditAction,
 )
+import audit_service
+
+# target_table → audit module name (for the audit_log.module column).
+_TABLE_MODULE_MAP: Dict[str, str] = {
+    "inventory_items": "inventory",
+    "raw_materials": "inventory",
+    "sale_records": "sales",
+    "finance_entries": "finance",
+    "hr_employees": "hr",
+    "attendance_logs": "hr",
+    "leave_requests": "hr",
+    "customers": "sales",
+    "vendors": "scm",
+    "purchase_orders": "scm",
+    "production_batches": "production",
+    "bom_items": "production",
+}
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# CHECK-constraint violation → human-readable message
+# ---------------------------------------------------------------------------
+# The database now enforces business rules via CHECK constraints (see
+# database_agent.py). When a write violates one, PostgreSQL raises an
+# IntegrityError whose text contains the constraint name. We map those names to
+# clean user-facing messages so the HITL/chat caller surfaces something readable
+# instead of a raw psycopg2 dump.
+_CONSTRAINT_MESSAGES: Dict[str, str] = {
+    "ck_finance_entries_entry_type": "Finance entry type must be 'REVENUE' or 'EXPENSE'.",
+    "ck_finance_entries_amount_non_negative": "Finance entry amount cannot be negative.",
+    "ck_sale_records_quantity_sold_positive": "Sale quantity must be greater than zero.",
+    "ck_sale_records_unit_price_non_negative": "Unit price cannot be negative.",
+    "ck_sale_records_discount_non_negative": "Discount cannot be negative.",
+    "ck_sale_records_tax_rate_range": "Tax rate must be between 0 and 100.",
+    "ck_inventory_items_quantity_non_negative": "Inventory quantity cannot be negative.",
+    "ck_inventory_items_unit_cost_non_negative": "Unit cost cannot be negative.",
+    "ck_inventory_items_reorder_level_non_negative": "Reorder level cannot be negative.",
+    "ck_hr_employees_salary_non_negative": "Salary cannot be negative.",
+    "ck_hr_employees_base_salary_non_negative": "Base salary cannot be negative.",
+    "ck_attendance_logs_status": "Attendance status must be Present, Absent, Late, or Leave.",
+    "ck_leave_requests_status": "Leave status must be Pending, Approved, or Rejected.",
+    "ck_leave_requests_dates": "Leave end date cannot be before start date.",
+    "ck_bom_items_quantity_per_unit_positive": "BOM quantity per unit must be greater than zero.",
+    "ck_production_batches_status": "Production status must be PENDING, ASSEMBLING, QC, or FINISHED.",
+    "ck_purchase_orders_status": "Purchase order status must be DRAFT, SENT, RECEIVED, or CANCELLED.",
+}
+
+
+def _integrity_error_message(exc: IntegrityError) -> str:
+    """Translate an IntegrityError (CHECK violation) into a readable message."""
+    error_str = str(getattr(exc, "orig", exc)).lower()
+    for constraint_name, message in _CONSTRAINT_MESSAGES.items():
+        if constraint_name in error_str:
+            return message
+    # Generic fallback — still cleaner than the full SQL/stack dump.
+    return f"Data validation failed: {getattr(exc, 'orig', exc)}"
 
 
 def _refresh_grounding_cache(table_name: str) -> None:
@@ -318,6 +375,7 @@ def _deduct_inventory_fifo(item_name: str, quantity_to_deduct: int, db_session: 
         if remaining <= 0:
             break
         deduct = min(batch.quantity, remaining)
+        before_qty = batch.quantity          # capture BEFORE mutating
         batch.quantity -= deduct
         remaining -= deduct
         db_session.add(batch)
@@ -327,6 +385,17 @@ def _deduct_inventory_fifo(item_name: str, quantity_to_deduct: int, db_session: 
             "deducted": deduct,
             "remaining_in_batch": batch.quantity,
         })
+        # Audit: one row per batch deducted, atomic with the caller's commit.
+        audit_service.write_audit(
+            action       = AuditAction.INVENTORY_DEDUCT_FIFO,
+            module       = "inventory",
+            target_table = target_table,
+            target_id    = batch.item_id,
+            description  = f"FIFO deduct {deduct} units of '{item_name}' (batch {batch.batch_number or batch.item_id}). Stock: {before_qty} → {batch.quantity}",
+            before_state = {"item_id": batch.item_id, "item_name": item_name, "quantity": before_qty, "batch_number": batch.batch_number},
+            after_state  = {"item_id": batch.item_id, "item_name": item_name, "quantity": batch.quantity, "batch_number": batch.batch_number},
+            session      = db_session,
+        )
 
     return {"success": True, "fifo_deductions": depleted, "error": None}
 
@@ -405,6 +474,31 @@ def execute_sale_cascade(data: dict, session: Session) -> dict:
     )
     session.add(fin)
 
+    # Audit: sale + revenue, atomic with the caller's commit.
+    audit_service.write_audit(
+        action       = AuditAction.SALE_RECORDED,
+        module       = "sales",
+        target_table = "sale_records",
+        description  = f"Sale: {item_name} x {quantity_sold} @ {unit_cost:.2f} = {total_amount:.2f} to '{raw_customer_name or 'Walk-in'}'",
+        after_state  = {
+            "item_name": item_name,
+            "quantity_sold": quantity_sold,
+            "unit_cost": unit_cost,
+            "total_amount": total_amount,
+            "customer": raw_customer_name or "Walk-in",
+            "fifo_batches_deducted": len(fifo_result["fifo_deductions"]),
+        },
+        session      = session,
+    )
+    audit_service.write_audit(
+        action       = AuditAction.FINANCE_ENTRY_CREATED,
+        module       = "finance",
+        target_table = "finance_entries",
+        description  = f"Revenue entry: {total_amount:.2f} for sale of {item_name} x {quantity_sold}",
+        after_state  = {"entry_type": "REVENUE", "amount": total_amount, "source": "sale_cascade"},
+        session      = session,
+    )
+
     # Caller commits the session (or rolls back on exception).
     return {
         "ok": True,
@@ -444,6 +538,8 @@ def execute_inventory_upsert(data: dict, session: Session,
     new_qty = int(data.get("quantity", 0) or 0)
 
     if existing is not None:
+        # Capture BEFORE mutating anything.
+        before_snap = {"item_id": existing.item_id, "quantity": existing.quantity, "unit_cost": existing.unit_cost}
         # Upsert: accumulate quantity, refresh optional fields
         existing.quantity = (existing.quantity or 0) + new_qty
         if data.get("unit_cost") is not None:
@@ -455,6 +551,17 @@ def execute_inventory_upsert(data: dict, session: Session,
             existing.batch_number = data["batch_number"]
         if data.get("expiry_date") is not None:
             existing.expiry_date = _parse_expiry_date(data["expiry_date"])
+        after_snap = {"item_id": existing.item_id, "quantity": existing.quantity, "unit_cost": existing.unit_cost}
+        audit_service.write_audit(
+            action       = AuditAction.INVENTORY_UPDATE,
+            module       = "inventory",
+            target_table = target_table,
+            target_id    = existing.item_id,
+            description  = f"Inventory restocked: '{item_name}' qty {before_snap['quantity']} → {after_snap['quantity']}",
+            before_state = before_snap,
+            after_state  = after_snap,
+            session      = session,
+        )
         return {
             "ok": True,
             "message": (
@@ -473,7 +580,7 @@ def execute_inventory_upsert(data: dict, session: Session,
 
         # Explicit constructor — never **data unpacking so these fields can't
         # be silently dropped by a missing key.
-        fields = dict(
+        fields: dict[str, Any] = dict(
             item_name     = item_name,
             sku           = data.get("sku") or _auto_sku(item_name),
             quantity      = new_qty,
@@ -493,6 +600,19 @@ def execute_inventory_upsert(data: dict, session: Session,
         record = Model(**fields)
         session.add(record)
         label = "raw materials" if target_table == "raw_materials" else "inventory"
+        audit_service.write_audit(
+            action       = AuditAction.INVENTORY_ADD,
+            module       = "inventory",
+            target_table = target_table,
+            description  = f"Inventory added: '{item_name}' qty={fields['quantity']} cost={fields['unit_cost']}",
+            before_state = None,
+            after_state  = {
+                "item_name": item_name, "quantity": fields["quantity"],
+                "unit_cost": fields["unit_cost"], "sku": fields["sku"],
+                "batch_number": fields["batch_number"],
+            },
+            session      = session,
+        )
         return {
             "ok": True,
             "message": f"New item '{item_name}' added to {label} with quantity {new_qty}.",
@@ -691,81 +811,89 @@ def execute_batch_inventory(payload: dict, target_table: str = "inventory_items"
 
     messages: list[str] = []
 
-    if tx_type == "add":
-        # Upsert every item into inventory_items — persists batch/expiry data
-        with get_session() as session:
-            for item in items:
-                item_data = {
-                    "item_name":    item.get("item_name", ""),
-                    "quantity":     item.get("quantity", 0),
-                    "unit_cost":    item.get("unit_cost", 0.0),
-                    "batch_number": item.get("batch_number"),
-                    "expiry_date":  item.get("expiry_date"),
-                    "reorder_level": item.get("reorder_level", 10),
-                    "sku":          item.get("sku"),
-                }
-                result = execute_inventory_upsert(_sanitize_data(item_data), session, add_table)
-                if not result["ok"]:
-                    session.rollback()
-                    return result
-                messages.append(result["message"])
-            session.commit()
-        _refresh_grounding_cache(add_table)  # after successful commit (no-op for raw_materials)
+    try:
+        if tx_type == "add":
+            # Upsert every item into inventory_items — persists batch/expiry data
+            with get_session() as session:
+                for item in items:
+                    item_data = {
+                        "item_name":    item.get("item_name", ""),
+                        "quantity":     item.get("quantity", 0),
+                        "unit_cost":    item.get("unit_cost", 0.0),
+                        "batch_number": item.get("batch_number"),
+                        "expiry_date":  item.get("expiry_date"),
+                        "reorder_level": item.get("reorder_level", 10),
+                        "sku":          item.get("sku"),
+                    }
+                    result = execute_inventory_upsert(_sanitize_data(item_data), session, add_table)
+                    if not result["ok"]:
+                        session.rollback()
+                        return result
+                    messages.append(result["message"])
+                session.commit()
+            _refresh_grounding_cache(add_table)  # after successful commit (no-op for raw_materials)
 
-    else:  # "deduct" — FIFO deduction cascade for each item
-        with get_session() as session:
-            for item in items:
-                item_name   = item.get("item_name", "")
-                qty_to_deduct = int(item.get("quantity", 0) or 0)
+        else:  # "deduct" — FIFO deduction cascade for each item
+            with get_session() as session:
+                for item in items:
+                    item_name   = item.get("item_name", "")
+                    qty_to_deduct = int(item.get("quantity", 0) or 0)
 
-                if not item_name or qty_to_deduct <= 0:
-                    continue
+                    if not item_name or qty_to_deduct <= 0:
+                        continue
 
-                # FIFO deduction across batches
-                fifo_result = _deduct_inventory_fifo(item_name, qty_to_deduct, session)
-                if not fifo_result["success"]:
-                    session.rollback()
-                    return {"ok": False, "message": fifo_result["error"]}
+                    # FIFO deduction across batches
+                    fifo_result = _deduct_inventory_fifo(item_name, qty_to_deduct, session)
+                    if not fifo_result["success"]:
+                        session.rollback()
+                        return {"ok": False, "message": fifo_result["error"]}
 
-                # Determine unit_cost from the first deducted batch
-                unit_cost: float = float(item.get("unit_cost") or 0.0)
-                if unit_cost == 0.0 and fifo_result["fifo_deductions"]:
-                    first_id = fifo_result["fifo_deductions"][0]["item_id"]
-                    anchor = session.exec(
-                        select(InventoryItem).where(InventoryItem.item_id == first_id)
-                    ).first()
-                    if anchor:
-                        unit_cost = float(anchor.unit_cost or 0.0)
+                    # Determine unit_cost from the first deducted batch
+                    unit_cost: float = float(item.get("unit_cost") or 0.0)
+                    if unit_cost == 0.0 and fifo_result["fifo_deductions"]:
+                        first_id = fifo_result["fifo_deductions"][0]["item_id"]
+                        anchor = session.exec(
+                            select(InventoryItem).where(InventoryItem.item_id == first_id)
+                        ).first()
+                        if anchor:
+                            unit_cost = float(anchor.unit_cost or 0.0)
 
-                sale_price = round(unit_cost * qty_to_deduct, 2)
+                    sale_price = round(unit_cost * qty_to_deduct, 2)
 
-                # Insert sale record
-                sale = SaleRecord(
-                    item_id       = fifo_result["fifo_deductions"][0]["item_id"],
-                    customer_name = item.get("customer_name") or "Walk-in",
-                    quantity_sold = qty_to_deduct,
-                    sale_price    = sale_price,
-                    sale_date     = local_now(),
-                )
-                session.add(sale)
+                    # Insert sale record
+                    sale = SaleRecord(
+                        item_id       = fifo_result["fifo_deductions"][0]["item_id"],
+                        customer_name = item.get("customer_name") or "Walk-in",
+                        quantity_sold = qty_to_deduct,
+                        sale_price    = sale_price,
+                        sale_date     = local_now(),
+                    )
+                    session.add(sale)
 
-                # Insert finance entry
-                finance = FinanceEntry(
-                    entry_type        = "REVENUE",
-                    amount            = sale_price,
-                    description       = f"Sale of {qty_to_deduct}x {item_name} (OCR receipt, FIFO deduction)",
-                    entry_date        = local_now(),
-                    expense_category  = None,
-                )
-                session.add(finance)
+                    # Insert finance entry
+                    finance = FinanceEntry(
+                        entry_type        = "REVENUE",
+                        amount            = sale_price,
+                        description       = f"Sale of {qty_to_deduct}x {item_name} (OCR receipt, FIFO deduction)",
+                        entry_date        = local_now(),
+                        expense_category  = None,
+                    )
+                    session.add(finance)
 
-                messages.append(
-                    f"Deducted {qty_to_deduct}x '{item_name}' via FIFO; "
-                    f"sale recorded at {sale_price:.2f}."
-                )
+                    messages.append(
+                        f"Deducted {qty_to_deduct}x '{item_name}' via FIFO; "
+                        f"sale recorded at {sale_price:.2f}."
+                    )
 
-            session.commit()
-        _refresh_grounding_cache("inventory_items")  # after successful commit
+                session.commit()
+            _refresh_grounding_cache("inventory_items")  # after successful commit
+
+    except IntegrityError as ie:
+        # CHECK-constraint violation during the batch — the session context has
+        # already discarded the uncommitted transaction; surface a clean message.
+        msg = _integrity_error_message(ie)
+        logger.warning("execute_batch_inventory constraint violation: %s", msg)
+        return {"ok": False, "message": msg}
 
     return {
         "ok": True,
@@ -906,6 +1034,30 @@ def execute_single_action(action_dict: dict) -> dict:
                     )
                     session.add(finance_entry)
 
+                    # Audit: sale + revenue (FIFO-deduct rows already added inside
+                    # _deduct_inventory_fifo). All atomic with the commit below.
+                    audit_service.write_audit(
+                        action       = AuditAction.SALE_RECORDED,
+                        module       = "sales",
+                        target_table = "sale_records",
+                        description  = f"Sale: {canonical_name} x {quantity_sold} @ {unit_price:.2f} = {grand_total:.2f} to '{customer_name or 'Walk-in'}'",
+                        after_state  = {
+                            "item_name": canonical_name, "quantity_sold": quantity_sold,
+                            "unit_price": unit_price, "grand_total": grand_total,
+                            "customer": customer_name or "Walk-in",
+                            "fifo_batches_deducted": len(fifo_result.get("fifo_deductions", [])),
+                        },
+                        session      = session,
+                    )
+                    audit_service.write_audit(
+                        action       = AuditAction.FINANCE_ENTRY_CREATED,
+                        module       = "finance",
+                        target_table = "finance_entries",
+                        description  = f"Revenue entry: {grand_total:.2f} for sale of {canonical_name} x {quantity_sold}",
+                        after_state  = {"entry_type": "REVENUE", "amount": grand_total, "source": "sale_cascade"},
+                        session      = session,
+                    )
+
                     # Single commit covers FIFO deduction + sale insert + finance entry
                     session.commit()
                     session.refresh(new_sale)
@@ -982,6 +1134,15 @@ def execute_single_action(action_dict: dict) -> dict:
                         joining_date = joining_dt,
                     )
                     session.add(record)
+                    audit_service.write_audit(
+                        action="EMPLOYEE_CREATED", module="hr", target_table="hr_employees",
+                        description=f"Employee created: {record.full_name}",
+                        after_state={
+                            "full_name": record.full_name, "department": record.department,
+                            "salary": salary_val, "base_salary": base_salary_val, "is_active": is_active_val,
+                        },
+                        session=session,
+                    )
                     session.commit()
                     _refresh_grounding_cache("hr_employees")  # after successful commit
                     return {"ok": True, "message": f"Employee '{record.full_name}' added (salary: {salary_val:.2f}, active: {is_active_val})."}
@@ -1030,6 +1191,13 @@ def execute_single_action(action_dict: dict) -> dict:
                         status       = cast_data.get("status") or "Pending",
                     )
                     session.add(leave_rec)
+                    audit_service.write_audit(
+                        action=AuditAction.LEAVE_REQUESTED, module="hr",
+                        target_table="leave_requests",
+                        description=f"Leave requested: employee_id={resolved_emp_id} {start_dt} to {end_dt}",
+                        after_state={"employee_id": resolved_emp_id, "start_date": str(start_dt), "end_date": str(end_dt), "reason": leave_rec.reason},
+                        session=session,
+                    )
                     session.commit()
                     return {
                         "ok": True,
@@ -1081,13 +1249,29 @@ def execute_single_action(action_dict: dict) -> dict:
                     ).first()
 
                     if existing:
+                        before_status = existing.status   # capture BEFORE mutating
                         existing.status = status_val
                         session.add(existing)
+                        audit_service.write_audit(
+                            action=AuditAction.ATTENDANCE_MARKED, module="hr",
+                            target_table="attendance_logs", target_id=existing.id,
+                            description=f"Attendance marked: employee_id={emp_id} status={status_val} date={att_date}",
+                            before_state={"employee_id": emp_id, "status": before_status, "date": str(att_date)},
+                            after_state={"employee_id": emp_id, "status": status_val, "date": str(att_date)},
+                            session=session,
+                        )
                         session.commit()
                         return {"ok": True, "message": f"Attendance updated: {emp_label} marked as {status_val} on {att_date}."}
                     else:
                         att_rec = AttendanceLog(employee_id=emp_id, date=att_date, status=status_val)
                         session.add(att_rec)
+                        audit_service.write_audit(
+                            action=AuditAction.ATTENDANCE_MARKED, module="hr",
+                            target_table="attendance_logs",
+                            description=f"Attendance marked: employee_id={emp_id} status={status_val} date={att_date}",
+                            after_state={"employee_id": emp_id, "status": status_val, "date": str(att_date)},
+                            session=session,
+                        )
                         session.commit()
                         return {"ok": True, "message": f"Attendance marked: {emp_label} is {status_val} on {att_date}."}
 
@@ -1096,6 +1280,14 @@ def execute_single_action(action_dict: dict) -> dict:
                 clean = {k: v for k, v in cast_data.items() if v is not None or k in ("description", "department")}
                 record = model_cls(**clean)
                 session.add(record)
+                if target_table == "finance_entries":
+                    audit_service.write_audit(
+                        action=AuditAction.FINANCE_ENTRY_CREATED, module="finance",
+                        target_table="finance_entries",
+                        description=f"Finance entry: {clean.get('entry_type')} {clean.get('amount')} — {clean.get('description', '')}",
+                        after_state=clean,
+                        session=session,
+                    )
                 session.commit()
                 _refresh_grounding_cache(target_table)  # no-op unless a grounding table
                 return {"ok": True, "message": f"Inserted into {target_table}."}
@@ -1141,6 +1333,9 @@ def execute_single_action(action_dict: dict) -> dict:
                 if not record:
                     return {"ok": False, "message": f"No record found in '{target_table}' matching: {conditions}"}
 
+                # Capture BEFORE applying any change (full row snapshot).
+                before_snap = audit_service._model_to_dict(record) or {}
+
                 # Apply new_data as SET clause
                 updated_fields = []
                 for col_name, col_value in new_data.items():
@@ -1152,6 +1347,21 @@ def execute_single_action(action_dict: dict) -> dict:
                 if not updated_fields:
                     return {"ok": False, "message": "No fields to update (all values were empty)."}
                 session.add(record)
+                # Audit: pick the most specific action for this table; atomic with commit.
+                _pk = before_snap.get("employee_id") or before_snap.get("item_id") or before_snap.get("id")
+                if target_table == "hr_employees":
+                    _upd_action = AuditAction.EMPLOYEE_UPDATED
+                elif target_table in ("inventory_items", "raw_materials"):
+                    _upd_action = AuditAction.INVENTORY_UPDATE
+                else:
+                    _upd_action = f"{target_table.upper()}_UPDATE"
+                audit_service.write_audit(
+                    action=_upd_action, module=_TABLE_MODULE_MAP.get(target_table, "system"),
+                    target_table=target_table, target_id=_pk,
+                    description=f"Updated {target_table}: changed {', '.join(updated_fields)}",
+                    before_state=before_snap, after_state=audit_service._model_to_dict(record),
+                    session=session,
+                )
                 session.commit()
                 session.refresh(record)
                 _refresh_grounding_cache(target_table)  # no-op unless a grounding table
@@ -1175,10 +1385,22 @@ def execute_single_action(action_dict: dict) -> dict:
                 objs = session.exec(query).all()
                 if not objs:
                     return {"ok": False, "message": f"No records in '{target_table}' matching: {cast_data}"}
+                # Snapshot every row BEFORE deletion so the audit retains the full state.
+                before_snaps = [audit_service._model_to_dict(o) or {} for o in objs]
                 for obj in objs:
                     session.delete(obj)
                 session.commit()
                 _refresh_grounding_cache(target_table)  # no-op unless a grounding table
+                # Audit AFTER commit (already persisted) → fire-and-forget (no session).
+                _del_module = _TABLE_MODULE_MAP.get(target_table, "system")
+                for snap in before_snaps:
+                    _del_pk = snap.get("employee_id") or snap.get("item_id") or snap.get("id") or snap.get("vendor_id") or snap.get("po_id")
+                    audit_service.write_audit(
+                        action=f"{target_table.upper()}_DELETE", module=_del_module,
+                        target_table=target_table, target_id=_del_pk,
+                        description=f"Record deleted from {target_table}: {snap}",
+                        before_state=snap, after_state=None,
+                    )
                 return {"ok": True, "message": f"Deleted {len(objs)} record(s) from {target_table}."}
 
             else:
@@ -1186,6 +1408,12 @@ def execute_single_action(action_dict: dict) -> dict:
 
     except ValidationError as ve:
         return {"ok": False, "message": f"Validation error: {ve}"}
+    except IntegrityError as ie:
+        # CHECK-constraint violation — the `with get_session()` block already
+        # discards the transaction on exit; return a clean readable message.
+        msg = _integrity_error_message(ie)
+        logger.warning("execute_single_action constraint violation: %s", msg)
+        return {"ok": False, "message": msg}
     except OperationalError as oe:
         return {"ok": False, "message": f"Database connection error: {oe}"}
     except Exception as exc:

@@ -64,10 +64,14 @@ _MODIFY_RE = re.compile(
     re.IGNORECASE,
 )
 _TABLE_PATTERNS: list[tuple[str, str]] = [
-    # raw_materials MUST be first so "raw material" matches before "inventory" and
-    # does not fall through to inventory_items.
+    # Most specific first, most generic last — first-match wins.
+    # raw_materials MUST be before inventory_items so "raw material" matches before
+    # "inventory" and does not fall through to inventory_items.
     (r"\b(raw\s+material|raw\s+materials|rawmaterial|material|materials|component|components)\b", "raw_materials"),
-    (r"\b(inventory|stock|item|items|product|products|batch)\b", "inventory_items"),
+    # production_batches MUST be before inventory_items so "batch"/"production" routes
+    # here, not to inventory. ("batch" was removed from the inventory_items pattern.)
+    (r"\b(production|batch|batches|manufacturing|assembly|assembl|assemble|produce|produced|producing)\b", "production_batches"),
+    (r"\b(inventory|stock|item|items|product|products)\b", "inventory_items"),
     (r"\b(sale|sales|transaction|transactions|sold)\b",          "sale_records"),
     (r"\b(finance|financial|expense|income|revenue|profit|loss|p&l|p\s+and\s+l|ledger|budget)\b", "finance_entries"),
     (r"\b(employee|employees|staff|hr|worker|workers|salary|payroll)\b", "hr_employees"),
@@ -624,6 +628,8 @@ def _handle_casual_message(user_input: str) -> dict | None:
 # Kept in sync with the modules the chat router supports (CHANGE 7).
 _CAPABILITIES_TEXT = (
     "=== WHAT I CAN HELP YOU WITH ===\n\n"
+    "I give plain, natural answers — if something hasn't been added yet or no "
+    "records exist, I'll tell you directly rather than showing an empty table.\n\n"
     "\U0001f4e6 INVENTORY (finished goods ready for sale)\n"
     "  - Show all inventory / search by name\n"
     "  - Add, update, or delete inventory items\n"
@@ -831,6 +837,8 @@ ENTITY RECOGNITION AND NORMALIZATION RULES:
      material_grade; inventory_items has batch_number, expiry_date).
    - "vendor" / "vendors" / "supplier" / "suppliers" → vendors
    - "purchase order" / "PO" / "procurement" → purchase_orders
+   - "production" / "batch" / "batches" / "manufacturing" / "assembly" → production_batches
+   - "BOM" / "bill of materials" / "bill of material" → bom_items
    - "supply chain" / "SCM" → (no single table — see SUPPLY CHAIN MODULE rules below)
    - "profile" / "account" / "my account" / "about me" / "user" → users
 
@@ -916,6 +924,92 @@ EXACT DATA RETRIEVAL RULE (MANDATORY):
   - If a query will return 0 rows, return a valid JSON with an honest no-records response.
   - For COUNT queries always use aggregate_fn: "COUNT" and a primary key column.
 
+=====================================
+EMPTY RESULT COMMUNICATION RULE (MANDATORY — applies to ALL tables):
+=====================================
+When you route a query to read_db or an aggregate, you do NOT know yet whether
+the database will return rows or not — that happens after your JSON is processed.
+However, you MUST include an "empty_response" field in every read_db JSON you
+emit. This field is a natural, human-friendly sentence that the system will
+display IF the database returns zero rows.
+
+The empty_response must:
+  - Sound like a knowledgeable human assistant, NOT a database error message
+  - Directly answer the user's question in the negative
+  - Be specific to what was asked (never generic like "No records found")
+  - Offer a helpful follow-up where relevant
+  - Use "we", "our", "you" naturally — this is a business assistant
+
+Format: add "empty_response": "<sentence>" at the TOP LEVEL of every read_db
+JSON, alongside intent, target_table, search_term, and payload.
+
+EXAMPLES — study these carefully and follow this exact tone:
+
+User: "have we ordered anything yet" / "any purchase orders"
+  empty_response: "No purchase orders have been placed yet. You can create one from the Supply Chain page whenever you're ready to order from a supplier."
+
+User: "is there any product not finished yet" / "any unfinished batches"
+  empty_response: "All production batches are finished — nothing is currently in progress. You can start a new batch from the Production page."
+
+User: "show me today's sales"
+  empty_response: "No sales have been recorded today yet. Once a sale is processed, it will appear here."
+
+User: "any employees on leave today"
+  empty_response: "No employees are on approved leave today — everyone should be available."
+
+User: "show low stock items" / "items below reorder level"
+  empty_response: "Great news — no items are currently below their reorder level. Your stock levels look healthy."
+
+User: "show overdue purchase orders"
+  empty_response: "No purchase orders are overdue right now. All open orders are within their expected delivery window."
+
+User: "show absent employees today"
+  empty_response: "No absences recorded today — all marked employees are present."
+
+User: "show all vendors"
+  empty_response: "No vendors have been added yet. Add your first supplier from the Supply Chain page under the Vendors tab."
+
+User: "show raw materials"
+  empty_response: "No raw materials have been added yet. Add materials from the Raw Materials section in the sidebar."
+
+User: "show expenses this month"
+  empty_response: "No expenses have been recorded this month yet."
+
+User: "show revenue this month"
+  empty_response: "No revenue has been recorded this month yet. Sales and other income will appear here once recorded."
+
+User: "show all customers"
+  empty_response: "No customers have been added yet. Customers are created automatically when you process a sale."
+
+User: "show production batches"
+  empty_response: "No production batches have been created yet. Start one by saying 'Assign [employee] to build [qty] [product]' or use the Production page."
+
+User: "show pending leave requests"
+  empty_response: "No leave requests are currently pending approval."
+
+User: "show unfinished batches" / "any product not finished"
+  empty_response: "All production batches are currently finished — nothing is in progress right now."
+
+TONE RULES for empty_response:
+  - If the empty result is GOOD news (no low stock, no overdue POs, no absences)
+    → start with a positive phrase: "Great news —", "All clear —", "Nothing to worry about —"
+  - If the empty result is NEUTRAL (no sales yet today, no orders placed yet)
+    → state it plainly and offer a next step
+  - NEVER say: "No records found", "Empty result", "0 rows", "null", "[]"
+  - NEVER use database language in the empty_response
+  - Keep it to 1-2 sentences maximum
+
+Complete example of a read_db JSON with empty_response:
+  {{
+    "intent": "read_db",
+    "target_table": "purchase_orders",
+    "search_term": "all",
+    "empty_response": "No purchase orders have been placed yet. You can create one from the Supply Chain page.",
+    "payload": {{"action": "SELECT", "target_table": "purchase_orders", "filters": {{"status": "DRAFT"}}}}
+  }}
+
+=====================================
+
 PROFILE / ABOUT ME RULE:
   - If the user says "my profile", "about me", "my account", "my details", or
     "my employee record", route to one of these tables:
@@ -995,6 +1089,59 @@ QUERY PATTERN RULES:
   → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "all",
       "payload": {{"action": "GROUP_BY", "target_table": "raw_materials",
                   "group_by_col": "supplier", "aggregate_fn": "COUNT", "aggregate_col": "item_id"}}}}
+
+=== PRODUCTION MODULE ===
+IMPORTANT READ vs WRITE SPLIT:
+  - Reading batch data → AI handles directly via read_db
+  - Status updates (PENDING→ASSEMBLING→QC→FINISHED) → redirect to Production page
+    These trigger FIFO raw material deduction + inventory addition — too complex
+    for a direct DB write. If user asks to advance a batch status, respond:
+    {{"intent": "chat", "response": "Batch status updates must be done on the Production page — advancing to FINISHED triggers automatic raw material deduction and finished goods addition to inventory. Use the status buttons on the batch row in the Production section."}}
+
+What the AI CAN do:
+- "show all production batches" / "list batches"
+  → {{"intent": "read_db", "target_table": "production_batches", "search_term": "all"}}
+- "show unfinished batches" / "batches not done" / "any product not finished yet"
+  / "pending production" / "in progress batches"
+  → {{"intent": "read_db", "target_table": "production_batches", "search_term": "all",
+      "payload": {{"action": "SELECT", "target_table": "production_batches",
+                  "filters": {{"status__ne": "FINISHED"}}}}}}
+  NOTE: if the backend does not support status__ne filter, use:
+  → {{"intent": "read_db", "target_table": "production_batches",
+      "search_term": "unfinished"}}
+- "show finished batches" / "completed production"
+  → {{"intent": "read_db", "target_table": "production_batches", "search_term": "all",
+      "payload": {{"action": "SELECT", "target_table": "production_batches",
+                  "filters": {{"status": "FINISHED"}}}}}}
+- "show pending batches" / "batches not started"
+  → {{"intent": "read_db", "target_table": "production_batches", "search_term": "all",
+      "payload": {{"action": "SELECT", "target_table": "production_batches",
+                  "filters": {{"status": "PENDING"}}}}}}
+- "show batches in QC" / "batches in quality control"
+  → {{"intent": "read_db", "target_table": "production_batches", "search_term": "all",
+      "payload": {{"action": "SELECT", "target_table": "production_batches",
+                  "filters": {{"status": "QC"}}}}}}
+- "show overdue batches" / "late production batches"
+  → {{"intent": "read_db", "target_table": "production_batches",
+      "search_term": "overdue"}}
+- "show batch for [product name]"
+  → {{"intent": "read_db", "target_table": "production_batches",
+      "search_term": "[product name]"}}
+- "how many batches this month" / "production count this month"
+  → {{"intent": "read_db", "target_table": "production_batches",
+      "search_term": "current_month",
+      "payload": {{"action": "AGGREGATE", "target_table": "production_batches",
+                  "aggregate_fn": "COUNT", "aggregate_col": "batch_id",
+                  "filters": {{"date_range": "current_month"}}}}}}
+- "total units produced this week" / "units produced this month"
+  → {{"intent": "read_db", "target_table": "production_batches",
+      "search_term": "this_week",
+      "payload": {{"action": "AGGREGATE", "target_table": "production_batches",
+                  "aggregate_fn": "SUM", "aggregate_col": "quantity_to_produce",
+                  "filters": {{"date_range": "this_week", "status": "FINISHED"}}}}}}
+- "assign [employee] to build [qty] [product] by [date]" (CREATE production batch)
+  → this is the create_production_order intent, already handled separately.
+    Do NOT route this to read_db or modify_db.
 
 === INVENTORY MODULE ===
 - "show all inventory" / "list products"
@@ -1219,6 +1366,25 @@ Table: raw_materials
   Never send: item_id (PK), created_at
   IMPORTANT: This is NOT inventory_items. Raw materials are production inputs,
   not finished goods. Always route raw material queries here, never to inventory_items.
+
+Table: production_batches
+  Columns: batch_id (PK), product_sku, product_name, quantity_to_produce,
+    assigned_to (FK→hr_employees), assigned_to_name, deadline, status,
+    notes, created_by, created_by_name, created_at, finished_at
+  Status values (EXACT case-sensitive): PENDING, ASSEMBLING, QC, FINISHED
+  Search by: product_name, assigned_to_name, status
+  READ: use read_db intent with target_table: "production_batches"
+  CREATE: use create_production_order intent (NOT modify_db)
+  STATUS UPDATES: redirect to Production page UI (not via chat)
+  NEVER generate INSERT/UPDATE payloads for status transitions.
+
+Table: bom_items
+  Columns: bom_id (PK), finished_product_sku, raw_material_sku,
+    quantity_per_unit, created_at
+  Purpose: defines how many units of raw_material_sku are needed to produce
+    one unit of finished_product_sku
+  READ: use read_db with target_table: "bom_items"
+  WRITE: redirect to BOM manager on Production page
 
 Table: vendors
   READ-ONLY via chat AI (use Supply Chain page UI for writes)

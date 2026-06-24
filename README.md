@@ -13,6 +13,12 @@ An AI-powered ERP system that automates receipt processing, inventory management
 | LLM | Qwen 2.5 7B Instruct (via HuggingFace Router) — single routing call, temperature 0.0 |
 | Embeddings | sentence-transformers `all-MiniLM-L6-v2` (384-dim, local CPU) |
 
+## Latest updates
+
+- **Database-level constraints** — added stronger DB schema validation to enforce integrity and prevent invalid writes.
+- **Complete audit log** — implemented full event capture, persistent audit storage, and frontend audit log display.
+- **Production module fixes** — corrected production batch lifecycle handling, BOM/raw-material deductions, and finished goods posting.
+
 ## Features
 
 - **Receipt OCR Pipeline** — Upload a receipt image → LayoutLMv3 extracts line items, totals, store name, and date → AI maps to ERP tables → Human-in-the-loop confirmation before committing
