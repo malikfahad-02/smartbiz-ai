@@ -1,0 +1,51 @@
+.suggested-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 0;
+}
+
+.suggested-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 20px;
+  background: rgba(83, 74, 183, 0.12);
+  border: 1px solid rgba(175, 169, 236, 0.25);
+  color: #afa9ec;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.suggested-chip:hover {
+  background: rgba(83, 74, 183, 0.25);
+  border-color: rgba(175, 169, 236, 0.5);
+}
+
+.suggested-chip:focus-visible {
+  outline: 2px solid rgba(175, 169, 236, 0.6);
+  outline-offset: 1px;
+}
+
+.suggested-chip-icon {
+  color: #534ab7;
+  flex-shrink: 0;
+}
+
+/* On narrow screens, scroll horizontally instead of wrapping into rows that
+   would push the input down. */
+@media (max-width: 640px) {
+  .suggested-prompts {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .suggested-prompts::-webkit-scrollbar {
+    display: none;
+  }
+}

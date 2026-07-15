@@ -38,6 +38,7 @@ from database_agent import (
 )
 from database_execution import _deduct_inventory_fifo, execute_inventory_upsert
 from database_agent import AuditAction
+from unit_constants import normalize_unit, is_valid_unit, DEFAULT_UNIT
 import audit_service
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,7 @@ def _serialize_batch(b: ProductionBatch, today: date) -> dict:
         "product_sku": b.product_sku,
         "product_name": b.product_name,
         "quantity_to_produce": b.quantity_to_produce,
+        "unit_of_measure": getattr(b, "unit_of_measure", "pcs") or "pcs",
         "assigned_to": b.assigned_to,
         "assigned_to_name": b.assigned_to_name,
         "deadline": _iso(b.deadline),
@@ -153,6 +155,7 @@ def create_batch(
     deadline: Optional[date],
     notes: Optional[str],
     created_by_id: int,
+    cost_override: Optional[dict] = None,
 ) -> dict:
     """Create a new production batch with denormalized display names. Status=PENDING."""
     if not product_sku or not product_sku.strip():
@@ -189,6 +192,8 @@ def create_batch(
             product_sku=product_sku,
             product_name=product.item_name,
             quantity_to_produce=quantity_to_produce,
+            # The produced quantity is measured in the finished product's own unit.
+            unit_of_measure=getattr(product, "unit_of_measure", DEFAULT_UNIT) or DEFAULT_UNIT,
             assigned_to=assigned_to_id,
             assigned_to_name=assigned_name,
             deadline=deadline,
@@ -199,6 +204,18 @@ def create_batch(
             created_at=local_now(),
         )
         session.add(batch)
+        session.flush()          # assign batch_id without ending the transaction
+        session.refresh(batch)
+
+        # Optional per-batch cost override → saved as a batch-level ProductCostConfig
+        # row in the SAME transaction, so it exists before the batch is FINISHED.
+        if cost_override:
+            from cost_service import save_batch_cost_override
+            save_batch_cost_override(
+                batch.batch_id, batch.product_sku, batch.product_name,
+                cost_override, session,
+            )
+
         session.commit()
         session.refresh(batch)
         logger.info("Production batch #%s created: %sx %s",
@@ -326,6 +343,7 @@ def update_batch_status(batch_id: int, new_status: str) -> dict:
                     "sku": bom.raw_material_sku,
                     "name": canonical_name,
                     "quantity_deducted": needed,
+                    "unit_of_measure": getattr(bom, "unit_of_measure", "pcs") or "pcs",
                 })
                 total_raw_cost += unit_cost * needed
 
@@ -340,6 +358,7 @@ def update_batch_status(batch_id: int, new_status: str) -> dict:
                     "item_name": batch.product_name,
                     "sku": batch.product_sku,
                     "quantity": batch.quantity_to_produce,
+                    "unit_of_measure": getattr(batch, "unit_of_measure", "pcs") or "pcs",
                     "unit_cost": finished_unit_cost,
                 },
                 session,
@@ -369,6 +388,12 @@ def update_batch_status(batch_id: int, new_status: str) -> dict:
                 session      = session,
             )
 
+            # Costing: compute the finished-goods unit cost + selling price, update the
+            # inventory rows, and write the BatchCostBreakdown audit record. Runs INSIDE
+            # this transaction so it is atomic with the batch FINISHED commit below.
+            from cost_service import compute_and_apply_batch_cost
+            cost_summary = compute_and_apply_batch_cost(batch, session)
+
             # Finalize the batch.
             before_status = batch.status        # capture BEFORE mutating
             batch.status = "FINISHED"
@@ -376,9 +401,14 @@ def update_batch_status(batch_id: int, new_status: str) -> dict:
             session.add(batch)
 
             session.commit()
+            batch_unit = getattr(batch, "unit_of_measure", "pcs") or "pcs"
+            deductions_desc = ", ".join(
+                f"{c['quantity_deducted']} {c.get('unit_of_measure', 'pcs')} of {c['name']}"
+                for c in consumed
+            )
             logger.info(
-                "Production batch #%s FINISHED: +%s %s, raw cost %.2f",
-                batch_id, batch.quantity_to_produce, batch.product_name, total_raw_cost,
+                "Production batch #%s FINISHED: +%s %s %s, raw cost %.2f",
+                batch_id, batch.quantity_to_produce, batch_unit, batch.product_name, total_raw_cost,
             )
             # Audit the status transition + the FINISHED-automation summary
             # (post-commit → fire-and-forget). The INVENTORY_DEDUCT_FIFO rows for
@@ -398,12 +428,13 @@ def update_batch_status(batch_id: int, new_status: str) -> dict:
                 module       = "production",
                 target_table = "production_batches",
                 target_id    = batch_id,
-                description  = f"FINISHED automation: {batch.quantity_to_produce}x '{batch.product_name}' produced. Raw materials deducted: {[c['sku'] for c in consumed]}. Production cost: {total_raw_cost:.2f}",
+                description  = f"FINISHED automation: {batch.quantity_to_produce} {batch_unit} of '{batch.product_name}' produced. Raw materials deducted: {deductions_desc}. Production cost: {total_raw_cost:.2f}",
                 after_state  = {
                     "batch_id": batch_id,
                     "product_name": batch.product_name,
                     "quantity_produced": batch.quantity_to_produce,
-                    "raw_materials_consumed": [{"sku": c["sku"], "quantity_consumed": c["quantity_deducted"]} for c in consumed],
+                    "unit_of_measure": batch_unit,
+                    "raw_materials_consumed": [{"sku": c["sku"], "quantity_consumed": c["quantity_deducted"], "unit": c.get("unit_of_measure", "pcs")} for c in consumed],
                     "production_cost": total_raw_cost,
                     "finished_at": batch.finished_at.isoformat() if batch.finished_at else None,
                 },
@@ -416,6 +447,7 @@ def update_batch_status(batch_id: int, new_status: str) -> dict:
                 "finished_goods_added": batch.quantity_to_produce,
                 "production_cost": total_raw_cost,
                 "finance_entry_created": True,
+                "cost_breakdown": cost_summary,
             }
 
         except HTTPException:
@@ -437,6 +469,7 @@ def _bom_to_dict(bom: BOMItem, raw_name: str, raw_unit_cost: float) -> dict:
         "raw_material_sku": bom.raw_material_sku,
         "raw_material_name": raw_name,
         "quantity_per_unit": bom.quantity_per_unit,
+        "unit_of_measure": getattr(bom, "unit_of_measure", "pcs") or "pcs",
         "raw_material_unit_cost": raw_unit_cost,
         "extended_cost_per_unit": round(bom.quantity_per_unit * raw_unit_cost, 2),
         "created_at": _iso(bom.created_at),
@@ -497,6 +530,7 @@ def create_bom_item(
     finished_product_sku: str,
     raw_material_sku: str,
     quantity_per_unit: float,
+    unit_of_measure: str | None = None,
 ) -> dict:
     """Create a new BOM rule with validation."""
     if not finished_product_sku or not raw_material_sku:
@@ -505,6 +539,9 @@ def create_bom_item(
         raise HTTPException(status_code=422, detail="A product cannot be its own raw material.")
     if quantity_per_unit is None or quantity_per_unit <= 0:
         raise HTTPException(status_code=422, detail="quantity_per_unit must be greater than 0.")
+
+    # Normalise the requested unit (may be blank → resolved from the raw material below).
+    requested_unit = normalize_unit(str(unit_of_measure)) if unit_of_measure else ""
 
     with get_session() as session:
         fp = session.exec(
@@ -530,10 +567,18 @@ def create_bom_item(
                 detail=f"BOM rule already exists for {finished_product_sku} + {raw_material_sku}.",
             )
 
+        # Resolve the BOM unit: use the caller's unit if valid, else inherit the
+        # raw material's own unit, else the system default.
+        if requested_unit and is_valid_unit(requested_unit):
+            bom_unit = requested_unit
+        else:
+            bom_unit = getattr(raw, "unit_of_measure", None) or DEFAULT_UNIT
+
         bom = BOMItem(
             finished_product_sku=finished_product_sku,
             raw_material_sku=raw_material_sku,
             quantity_per_unit=quantity_per_unit,
+            unit_of_measure=bom_unit,
             created_at=local_now(),
         )
         session.add(bom)

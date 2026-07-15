@@ -49,9 +49,9 @@ from db_utils import (
 import live_cache
 from memory_service import (
     retrieve_relevant_memories,
-    store_memory,
-    should_store_as_memory,
 )
+# store_memory / should_store_as_memory now run as a BackgroundTask scheduled in
+# main.py's /api/chat endpoint (Phase 3.2), so they are no longer imported here.
 
 from datetime import date
 from sqlmodel import select, col
@@ -269,6 +269,20 @@ _RM_FINISHED_CUES = _re_rm.compile(
 _RM_REPLY_RAW = _re_rm.compile(r"\b(raw|material|materials|production)\b", _re_rm.IGNORECASE)
 _RM_REPLY_FINISHED = _re_rm.compile(r"\b(finished|product|sale|sell|inventory|good|goods)\b", _re_rm.IGNORECASE)
 
+# Signals that the user has MOVED ON to a new request instead of answering the
+# pending Finished-Good-vs-Raw-Material question (question words + read/command
+# verbs + report nouns that never appear in a genuine "finished vs raw" answer).
+# When any of these are present we abandon the pending clarification so the new
+# message routes normally — otherwise unrelated queries like "what were today's
+# total sales?" get hijacked and the clarifier re-asks itself forever.
+_RM_MOVED_ON_RE = _re_rm.compile(
+    r"\b(what|whats|which|how|who|whom|when|where|why|show|list|display|view|see|"
+    r"find|search|lookup|update|delete|remove|edit|change|run|generate|report|"
+    r"total|totals|revenue|profit|loss|payroll|expense|expenses|p&l|"
+    r"today|yesterday|week|month)\b",
+    _re_rm.IGNORECASE,
+)
+
 # "add a new item called X" style — only fires WITHOUT a leading quantity, so it never
 # hijacks restock/sale flows like "add 10 espresso beans".
 _RM_ADD_ITEM_RE = _re_rm.compile(
@@ -325,12 +339,21 @@ def _handle_raw_material_clarification(user_input: str, history: list[dict]) -> 
     pending = _RM_CLARIFY_MARKER.search(last_assistant or "")
     if pending:
         item_name = pending.group(1).strip()
-        if _RM_REPLY_RAW.search(text) and not _RM_REPLY_FINISHED.search(text):
+        # If the message is clearly a NEW request (question / read / command), the
+        # user has moved on — drop the pending clarification and let normal routing
+        # answer it. Prevents unrelated queries ("what were today's total sales?")
+        # from being swallowed and the clarifier re-asking itself endlessly.
+        if _RM_MOVED_ON_RE.search(text):
+            return None
+        raw_reply = _RM_REPLY_RAW.search(text)
+        fin_reply = _RM_REPLY_FINISHED.search(text)
+        if raw_reply and not fin_reply:
             return _rm_build_add_preview(item_name, "raw_materials")
-        if _RM_REPLY_FINISHED.search(text) and not _RM_REPLY_RAW.search(text):
+        if fin_reply and not raw_reply:
             return _rm_build_add_preview(item_name, "inventory_items")
-        # Couldn't tell — ask again with the options spelled out.
-        return _rm_clarify_question(item_name)
+        # Not a recognisable category answer either — don't re-ask (that loops and
+        # hijacks the next turn); let normal routing handle this message instead.
+        return None
 
     # 2) Is this an "add a new item called X" request (no leading quantity)?
     if _RM_HAS_QUANTITY_RE.search(text):
@@ -339,6 +362,13 @@ def _handle_raw_material_clarification(user_input: str, history: list[dict]) -> 
     if not m:
         return None
     item_name = m.group(1).strip().rstrip(".?!")
+    # Strip a trailing category cue the capture may have swept in, e.g.
+    # "wood in raw material" -> "wood", "table as a finished good" -> "table".
+    item_name = _re_rm.sub(
+        r"\s+(?:in|as|to|for)\s+(?:a\s+)?(?:raw\s+material|raw\s+materials|"
+        r"finished\s+good|finished\s+product|production|inventory|sale)s?\s*$",
+        "", item_name, flags=_re_rm.IGNORECASE,
+    ).strip()
     if not item_name:
         return None
 
@@ -523,21 +553,121 @@ def _read_result_is_empty(table_data) -> bool:
     return False
 
 
+def _generate_teach_hint(search_term: str, target_table: str) -> str | None:
+    """Generate a teaching hint for an empty result based on what was searched.
+    Used only when the LLM did not already provide a teach_hint."""
+    search_lower = (search_term or "").lower()
+
+    # Searched Inventory for something that sounds like a raw material.
+    raw_material_keywords = ["battery", "screen", "glass", "chassis", "wire",
+                             "cable", "chip", "component", "material", "raw",
+                             "sheet", "plate", "pipe", "rod", "bolt", "screw"]
+    if target_table == "inventory_items" and any(k in search_lower for k in raw_material_keywords):
+        return (f"Tip: '{search_term}' sounds like a raw material. "
+                f"Try: 'show raw material {search_term}'")
+
+    # Searched Raw Materials for something that sounds like a finished product.
+    finished_product_keywords = ["phone", "mobile", "laptop", "tablet", "tv",
+                                 "biscuit", "milk", "juice", "snack", "food"]
+    if target_table == "raw_materials" and any(k in search_lower for k in finished_product_keywords):
+        return (f"Tip: '{search_term}' might be a finished product. "
+                f"Try: 'show inventory {search_term}'")
+
+    if target_table == "purchase_orders":
+        return "Tip: Purchase orders can only be created from the Supply Chain page, not via chat."
+
+    if target_table == "production_batches":
+        return "Tip: To create a production batch, say 'Assign [employee] to build [qty] [product]'."
+
+    return None
+
+
 def _empty_read_response(result: dict, table: str) -> dict:
     """Build a natural chat response for an empty read, preferring the LLM's
-    own "empty_response" sentence, then a per-table fallback."""
+    own "empty_response" sentence, then a per-table fallback. Adds a teach_hint
+    (from the LLM, or generated here) when one is helpful."""
     empty_msg = result.get("empty_response")
     if not empty_msg:
         empty_msg = _EMPTY_RESULT_FALLBACKS.get(
             table,
             "Nothing found for that query. Try rephrasing or check if any data has been added yet.",
         )
+    teach_hint = result.get("teach_hint") or _generate_teach_hint(
+        search_term=result.get("search_term", ""),
+        target_table=table,
+    )
     return {
         "intent": "chat",
         "response": empty_msg,
+        "teach_hint": teach_hint,
         "payload": None,
         "target_table": None,
     }
+
+
+# ── Context-poisoning guard ──────────────────────────────────────────────────
+# Signals that the LAST assistant message was a clarifying question.
+_CLARIFICATION_SIGNALS = (
+    "should i add", "finished good or raw material", "which record", "which field",
+    "please specify", "could you clarify", "can you clarify", "please provide",
+    "would you like to update", "what would you like to", "which table",
+    "what quantity", "what price", "more detail", "could you provide",
+    "please tell me", "which one",
+)
+# Signals that the user IS answering that clarifying question (keep history intact).
+_CLARIFICATION_ANSWER_SIGNALS = (
+    "finished good", "raw material", "inventory", "material", "product",
+    "yes", "no", "ok", "okay", "first", "second", "the first", "the second",
+    "correct", "right", "both", "either",
+)
+# A NEW command verb means the user issued a fresh request, NOT an answer — even if
+# it happens to contain a category word (e.g. "add wood in raw material" is a new
+# add, not an answer of "raw material" to a chair question).
+_FRESH_COMMAND_RE = _re_rm.compile(
+    r"\b(add|insert|create|register|show|list|display|get|find|search|sell|sold|"
+    r"buy|assign|update|change|edit|delete|remove|produce|build|make|manufacture|"
+    r"assemble|run|generate|mark|record|what|which|how|who|when|where)\b",
+    _re_rm.IGNORECASE,
+)
+
+
+def _drop_stale_clarification(history: list[dict], new_input: str) -> list[dict]:
+    """Break the context-poisoning loop.
+
+    If the most recent assistant message was a clarifying question (e.g. "Should I
+    add 'chair' as Finished Good or Raw Material?") and the user's NEW message does
+    NOT answer it, remove that stale question from the history so neither the
+    heuristic clarifier nor the LLM re-asks it. If the user IS answering, history is
+    returned untouched so the two-turn clarify→answer flow still works.
+    """
+    if not history:
+        return history
+
+    last_idx = None
+    last_content = ""
+    for i in range(len(history) - 1, -1, -1):
+        if history[i].get("role") == "assistant":
+            last_idx = i
+            last_content = (history[i].get("content") or "").lower()
+            break
+    if last_idx is None:
+        return history
+
+    if not any(sig in last_content for sig in _CLARIFICATION_SIGNALS):
+        return history  # last assistant turn wasn't a clarification — nothing to do
+
+    # A short category answer ("raw material", "the first") keeps history so the
+    # two-turn flow works — but a fresh command ("add wood in raw material",
+    # "show all employees") means the user moved on, even if a category word appears.
+    if any(sig in new_input.lower() for sig in _CLARIFICATION_ANSWER_SIGNALS) \
+            and not _FRESH_COMMAND_RE.search(new_input):
+        return history  # user is genuinely answering the question — keep it
+
+    logger.info(
+        "handle_chat: dropping stale clarification from history to prevent loop. "
+        "Stale: '%s...' | New input: '%s'", last_content[:60], new_input[:60],
+    )
+    return [msg for i, msg in enumerate(history) if i != last_idx]
 
 
 def handle_chat(user_input: str, history: list[dict], db_session=None, session_id=None) -> dict:
@@ -552,28 +682,29 @@ def handle_chat(user_input: str, history: list[dict], db_session=None, session_i
     # _dispatch_chat (grounding, memory_retrieve) and process_chat (llm_call).
     t_total = perf_counter()
     timings: dict[str, float] = {}
+    # Break any context-poisoning loop BEFORE routing: if the last assistant turn was
+    # a clarifying question the user has now moved on from, drop it so it can't be
+    # re-asked by the heuristic clarifier (_dispatch_chat) or the LLM (process_chat).
+    history = _drop_stale_clarification(history or [], user_input)
     result = _dispatch_chat(user_input, history, db_session=db_session, timings=timings)
 
-    # Phase 3.2: fire-and-forget long-term memory storage (never affects the response).
-    # NOTE: this runs AFTER the response dict is built — measured separately to confirm
-    # whether it adds to user-visible latency (it does, since the call is synchronous).
-    t_store = perf_counter()
-    try:
-        should, content, source_type = should_store_as_memory(user_input, result)
-        if should and content:
-            store_memory(content, source_type=source_type, session_id=session_id, db_session=db_session)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("memory storage skipped (chat unaffected): %s", exc)
-    timings["store_ms"] = (perf_counter() - t_store) * 1000
+    # Phase 3.2: long-term memory storage now runs as a FastAPI BackgroundTask
+    # scheduled by the /api/chat endpoint AFTER the response is sent — it no longer
+    # contributes to user-visible latency here. (store_memory uses its own DB
+    # connection, so it is safe to run once the request session has closed.)
+
+    # Surface whether this turn was answered by heuristics (LLM unavailable) so the
+    # frontend can show an "offline mode" banner. Set by process_chat via timings.
+    result["heuristic_mode"] = bool(timings.get("heuristic_mode", False))
 
     timings["total_ms"] = (perf_counter() - t_total) * 1000
     logger.info(
-        "chat_timing: grounding=%dms memory_retrieve=%dms llm_call=%dms store=%dms total=%dms",
+        "chat_timing: grounding=%dms memory_retrieve=%dms llm_call=%dms total=%dms heuristic=%s",
         int(timings.get("grounding_ms", 0)),
         int(timings.get("memory_retrieve_ms", 0)),
         int(timings.get("llm_call_ms", 0)),
-        int(timings.get("store_ms", 0)),
         int(timings.get("total_ms", 0)),
+        result["heuristic_mode"],
     )
     return result
 
@@ -755,33 +886,77 @@ def _dispatch_chat(user_input: str, history: list[dict], db_session=None, timing
                     "target_table": None,
                 }
             if item_name and qty_sold > 0:
-                pv = preview_sale(item_name, qty_sold)
+                # Extract the customer-stated selling price from the LLM payload
+                # (strip currency symbols / thousands separators before parsing).
+                raw_unit_price = data.get("unit_price") or data.get("sale_price") or data.get("price") or 0
+                try:
+                    stated_unit_price = float(
+                        str(raw_unit_price).replace(",", "").replace("Rs", "").replace("rs", "").strip()
+                    )
+                except (ValueError, TypeError):
+                    stated_unit_price = 0.0
+                try:
+                    discount_pct = float(data.get("discount_applied") or data.get("discount_pct") or 0)
+                except (ValueError, TypeError):
+                    discount_pct = 0.0
+                try:
+                    tax_rate = float(data.get("tax_rate") or 0)
+                except (ValueError, TypeError):
+                    tax_rate = 0.0
+
+                pv = preview_sale(
+                    item_name=item_name,
+                    quantity_sold=qty_sold,
+                    unit_price=stated_unit_price,
+                    discount_pct=discount_pct,
+                    tax_rate=tax_rate,
+                )
                 if pv["ok"] and pv["preview"]:
                     prev = pv["preview"]
                     payload["data"] = {
                         "item_name":        prev["item_name"],
-                        "unit_price":       prev["unit_cost"],
+                        "unit_price":       prev["unit_price"],   # selling price (user-stated)
+                        "cost_price":       prev["cost_price"],   # COGS from inventory
                         "customer_name":    data.get("customer_name") or "",
+                        "customer_id":      data.get("customer_id"),
                         "quantity_sold":    prev["quantity_sold"],
-                        "sale_price":       prev["total_amount"],
+                        "sale_price":       prev["grand_total"],
                         "sale_date":        None,
-                        "discount_applied": data.get("discount_applied") or data.get("discount_pct") or 0,
-                        "tax_rate":         data.get("tax_rate") or 0,
+                        "discount_applied": discount_pct,
+                        "tax_rate":         tax_rate,
+                        "profit_amount":    prev["profit_amount"],
                     }
+                    # Attach the full preview so the HITL form can render a profit card.
+                    payload["sale_preview"] = prev
+
+                    if prev["selling_below_cost"]:
+                        profit_line = f"\n⚠️ **Selling BELOW cost** — Loss: Rs. {abs(prev['profit_amount']):.2f}"
+                    elif prev["profit_amount"] > 0:
+                        profit_line = f"\n💰 **Profit:** Rs. {prev['profit_amount']:.2f} ({prev['profit_margin']}% margin)"
+                    else:
+                        profit_line = ""
+                    warning_line = f"\n\n{pv['warning']}" if pv.get("warning") else ""
+
                     return {
                         "intent": "modify_db",
                         "response": (
-                            "**Sale preview:** "
-                            + prev["item_name"] + " x "
-                            + str(prev["quantity_sold"])
-                            + " @ " + f"{prev['unit_cost']:.2f}"
-                            + " = **" + f"{prev['total_amount']:.2f}" + "**\n\n"
-                            + "Current stock: " + str(prev["current_stock"])
-                            + " -> After sale: " + str(prev["stock_after_sale"])
-                            + "\n\nPlease confirm in the form below."
+                            f"**Sale Preview — {prev['item_name']}**\n\n"
+                            f"Qty: {prev['quantity_sold']} units\n"
+                            f"Cost Price: Rs. {prev['cost_price']:.2f}/unit (what you paid)\n"
+                            f"Sell Price: Rs. {prev['unit_price']:.2f}/unit (what customer pays)\n"
+                            f"─────────────────────\n"
+                            f"Revenue:    Rs. {prev['grand_total']:.2f}\n"
+                            f"COGS:       Rs. {prev['total_cost']:.2f}"
+                            + profit_line
+                            + f"\n─────────────────────\n"
+                            f"Stock: {prev['current_stock']} → {prev['stock_after_sale']} after sale"
+                            + warning_line
+                            + "\n\nConfirm in the form below."
                         ),
                         "payload": payload,
                         "target_table": tbl,
+                        "sale_preview": prev,
+                        "sale_warning": pv.get("warning"),
                     }
                 else:
                     return {

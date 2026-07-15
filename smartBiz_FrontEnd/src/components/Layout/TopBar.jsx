@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { HiOutlineBell, HiOutlineBars3, HiOutlineXMark, HiOutlineExclamationTriangle } from 'react-icons/hi2';
-import { Bell, CheckCircle, CalendarDays, Package } from 'lucide-react';
+import { Bell, CheckCircle, CalendarDays, Package, Sparkles } from 'lucide-react';
 import useAuthStore from '@/stores/authStore';
 import { authHeaders } from '@/services/api';
+import { getPromptsForPath } from '../SuggestedPrompts';
 import SettingsSidebar from '../SettingsSidebar';
 import './TopBar.css';
 
@@ -22,8 +23,15 @@ const POLL_INTERVAL_MS = 60_000;
 
 export default function TopBar({ onMenuClick }) {
   const location = useLocation();
+  const navigate = useNavigate();
   const user = useAuthStore((s) => s.user);
   const title = routeTitles[location.pathname] || 'SmartBiz AI';
+
+  // Navigate to the chat with the first contextual prompt for this page pre-sent.
+  const askAboutPage = () => {
+    const firstPrompt = getPromptsForPath(location.pathname)[0];
+    navigate(`/chat?prompt=${encodeURIComponent(firstPrompt)}`);
+  };
 
   const [alerts, setAlerts] = useState([]);
   const [dropdownOpen, setDropdownOpen] = useState(false);
@@ -79,6 +87,20 @@ export default function TopBar({ onMenuClick }) {
       </div>
 
       <div className="topbar-right">
+        {/* ── Ask AI about this page (hidden on the chat page itself) ── */}
+        {location.pathname !== '/chat' && (
+          <button
+            type="button"
+            className="topbar-ask-ai"
+            onClick={askAboutPage}
+            aria-label="Ask AI about this page"
+            title="Ask AI about this page"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span className="topbar-ask-ai-text">Ask about this page</span>
+          </button>
+        )}
+
         {/* ── Notification Bell ─────────────────────────────── */}
         <div className="topbar-notification-wrap" ref={dropdownRef}>
           <button

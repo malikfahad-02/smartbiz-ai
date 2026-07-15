@@ -1,7 +1,25 @@
 import { create } from 'zustand';
-import { sendChat, confirmAction, getEmployeeById, updateEmployeeById, authHeaders } from '@/services/api';
+import { sendChat, confirmAction, getEmployeeById, updateEmployeeById, authHeaders, submitChatFeedback } from '@/services/api';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
+
+// Backend metadata fields (empty_response, teach_hint, heuristic_mode, target_table,
+// search_term, intent, payload) are NEVER meant to be shown to the user — only the
+// human-friendly `response` text is. When the LLM occasionally leaks one of these as
+// a literal line inside its own response prose (e.g. a second line
+// `empty_response: "No expenses recorded..."`), strip those metadata lines so the
+// bubble shows only the real sentence. Anchored on the exact field names at the start
+// of a line, so ordinary prose containing a colon is untouched.
+const _LEAKED_META_LINE_RE =
+  /^\s*(?:empty_response|teach_hint|heuristic_mode|target_table|search_term|intent|payload)\s*[:=].*$/gim;
+
+function stripLeakedMetadata(text) {
+  if (typeof text !== 'string') return text;
+  const cleaned = text.replace(_LEAKED_META_LINE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+  // If stripping removed everything (whole string was metadata), keep the original
+  // rather than render an empty bubble.
+  return cleaned.length > 0 ? cleaned : text;
+}
 
 const useChatStore = create((set, get) => ({
   messages: [
@@ -15,6 +33,16 @@ const useChatStore = create((set, get) => ({
     },
   ],
   isTyping: false,
+  // True once the user sends a message in THIS mounted session. Drives the
+  // SuggestedPrompts visibility — restored chat history must NOT hide the chips,
+  // only a fresh live send should. Reset by clearChat.
+  hasSentThisSession: false,
+  // Offline-resilience state (Track 2): chatError drives the StatusBanner when a
+  // request fails; lastUserMessage lets the banner's Retry re-send; heuristicMode
+  // is true when the last reply came from heuristics (LLM unavailable).
+  chatError: null,        // null | { type: 'network' | 'server', message }
+  lastUserMessage: null,
+  heuristicMode: false,
   pendingAction: null,
   employeeToEdit: null,
   lastTableData: null,
@@ -107,6 +135,9 @@ const useChatStore = create((set, get) => ({
     set((state) => ({
       messages: [...state.messages, userMsg],
       isTyping: true,
+      hasSentThisSession: true,
+      lastUserMessage: text,
+      chatError: null,
     }));
 
     // ── Employee ID detection — intercept before LLM call
@@ -132,7 +163,24 @@ const useChatStore = create((set, get) => ({
       const result = await sendChat(text, history);
 
       if (!result.success) {
-        throw new Error(result.error || 'Chat request failed');
+        // Distinguish a true network failure (backend unreachable) from a server
+        // error (5xx) so the StatusBanner can show the right message + action.
+        const errText = result.error || 'Chat request failed';
+        const isNetwork = /network error|failed to fetch|is the backend running/i.test(errText);
+        set((state) => ({
+          messages: [...state.messages, {
+            id: `error-${Date.now()}`,
+            role: 'assistant',
+            content: isNetwork
+              ? "I couldn't reach SmartBiz AI. Please check your connection and try again."
+              : 'SmartBiz AI is temporarily unavailable. Your message was not sent.',
+            timestamp: new Date().toISOString(),
+            intent: 'chat',
+          }],
+          isTyping: false,
+          chatError: { type: isNetwork ? 'network' : 'server', message: errText },
+        }));
+        return;
       }
 
       const data = result.data;
@@ -256,6 +304,9 @@ const useChatStore = create((set, get) => ({
             // Not valid JSON — use as-is
           }
         }
+        // Drop any metadata field the LLM leaked into its own prose (e.g. a trailing
+        // `empty_response: "..."` line) so only the human-friendly sentence shows.
+        responseText = stripLeakedMetadata(responseText);
         const assistantMsg = {
           id: `assistant-${Date.now()}`,
           role: 'assistant',
@@ -265,6 +316,10 @@ const useChatStore = create((set, get) => ({
           target_table: data?.target_table || null,
           table_data: data?.table_data || null,
           file_url: data?.file_url || null,
+          teach_hint: data?.teach_hint || null,
+          // Feedback metadata — sent with a thumbs-down flag on this response.
+          message_id: data?.message_id ?? null,
+          intent_detected: data?.intent ?? null,
           payload: null,
           proactive_alerts: Array.isArray(data?.proactive_alerts) ? data.proactive_alerts : [],
         };
@@ -272,6 +327,7 @@ const useChatStore = create((set, get) => ({
           messages: [...state.messages, assistantMsg],
           isTyping: false,
           pendingAction: null,
+          heuristicMode: data?.heuristic_mode === true,
           ...(data?.table_data ? { lastTableData: data.table_data } : {}),
         }));
       }
@@ -286,8 +342,44 @@ const useChatStore = create((set, get) => ({
       set((state) => ({
         messages: [...state.messages, errorMsg],
         isTyping: false,
+        chatError: { type: 'network', message: err.message || 'Network error' },
       }));
     }
+  },
+
+  // Dismiss the offline-status banner (manual × or auto-timeout).
+  dismissBanner: () => set({ chatError: null }),
+
+  // Re-send the last user message (StatusBanner "Retry" / "Try anyway").
+  retryLastMessage: () => {
+    const { lastUserMessage, sendMessage } = get();
+    set({ chatError: null });
+    if (lastUserMessage) sendMessage(lastUserMessage);
+  },
+
+  // Flag an AI response (thumbs-down). Resolves the preceding user query from the
+  // message list, then fires the feedback POST asynchronously — never blocks the UI.
+  submitFeedback: async (assistantMsgId, feedbackType, comment = '') => {
+    const { messages } = get();
+    const idx = messages.findIndex((m) => m.id === assistantMsgId);
+    if (idx === -1) return false;
+    const assistantMsg = messages[idx];
+    // The user query is the most recent user message before this assistant turn.
+    let userQuery = '';
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      if (messages[i].role === 'user') { userQuery = messages[i].content; break; }
+    }
+    const result = await submitChatFeedback({
+      message_id: assistantMsg.message_id ?? null,
+      session_id: 'default_user',
+      user_query: userQuery,
+      ai_response: assistantMsg.content ?? null,
+      intent_detected: assistantMsg.intent_detected ?? assistantMsg.intent ?? null,
+      target_table: assistantMsg.target_table ?? null,
+      feedback_type: feedbackType,
+      user_comment: comment || null,
+    });
+    return !!(result && result.success);
   },
 
   confirmPending: async (enrichedPayload) => {
@@ -375,6 +467,9 @@ const useChatStore = create((set, get) => ({
         },
       ],
       pendingAction: null,
+      hasSentThisSession: false,
+      chatError: null,
+      heuristicMode: false,
     });
   },
 }));

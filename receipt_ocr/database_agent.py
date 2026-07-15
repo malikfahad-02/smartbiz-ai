@@ -34,6 +34,8 @@ from datetime import date as DateType, datetime, timedelta
 from tz_utils import local_now
 from typing import Any, ClassVar, Dict, List, Optional
 
+from unit_constants import DEFAULT_UNIT
+
 # Load .env file into os.environ (no-op if python-dotenv not installed)
 try:
     from dotenv import load_dotenv
@@ -95,10 +97,21 @@ class InventoryItem(SQLModel, table=True):
     quantity: int = Field(default=0)
     unit_cost: float = Field(default=0.0)
     reorder_level: int = Field(default=10)
+    # Unit of measure — "pcs", "kg", "m", "L", "m²", … (see unit_constants.VALID_UNITS)
+    unit_of_measure: str = Field(default=DEFAULT_UNIT)
 
     # NEW — Batch tracking for FMCG lifecycle management
     batch_number: Optional[str] = Field(default=None, index=True)
     expiry_date: Optional[DateType] = Field(default=None)
+
+    # Selling price — set automatically after batch completion via cost formula
+    selling_price: Optional[float] = Field(default=None)
+
+    # Cost of goods (computed at batch FINISHED time from ProductCostConfig)
+    cost_of_goods_sold: Optional[float] = Field(default=None)
+
+    # Profit margin percentage for dashboard display
+    profit_margin_pct: Optional[float] = Field(default=None)
 
     # created_at — used as FIFO fallback sort key when expiry_date is equal
     created_at: Optional[datetime] = Field(default_factory=local_now)
@@ -129,6 +142,8 @@ class RawMaterial(SQLModel, table=True):
     quantity: int = Field(default=0)
     unit_cost: float = Field(default=0.0)
     reorder_level: int = Field(default=10)
+    # Unit of measure — mirrors InventoryItem (see unit_constants.VALID_UNITS).
+    unit_of_measure: str = Field(default=DEFAULT_UNIT)
     batch_number: Optional[str] = Field(default=None, index=True)
     expiry_date: Optional[DateType] = Field(default=None)
 
@@ -157,6 +172,8 @@ class SaleRecord(SQLModel, table=True):
     customer_name: Optional[str] = Field(default=None)
     customer_id: Optional[int] = Field(default=None, foreign_key="customers.id")
     quantity_sold: int = Field(default=1)
+    # Unit of measure — inherited from the inventory row sold (see unit_constants).
+    unit_of_measure: str = Field(default=DEFAULT_UNIT)
     unit_price: Optional[float] = Field(default=0.0)
     sale_price: float = Field(default=0.0)  # kept for backward compatibility
     sale_date: datetime = Field(default_factory=local_now)
@@ -166,6 +183,12 @@ class SaleRecord(SQLModel, table=True):
     tax_amount: Optional[float] = Field(default=None)
     grand_total: Optional[float] = Field(default=None)
     pdf_filename: Optional[str] = Field(default=None)
+
+    # Cost price at time of sale — snapshot from inventory_items.cost_of_goods_sold
+    cost_price: Optional[float] = Field(default=None)
+
+    # Profit on this sale = grand_total - (cost_price * quantity_sold)
+    profit_amount: Optional[float] = Field(default=None)
 
 
 class FinanceEntry(SQLModel, table=True):
@@ -206,6 +229,10 @@ class HREmployee(SQLModel, table=True):
     department: Optional[str] = None
     salary: float = Field(default=0.0)
     base_salary: Optional[float] = Field(default=None)
+    email: Optional[str] = Field(default=None)
+    phone: Optional[str] = Field(default=None)
+    address: Optional[str] = Field(default=None)
+    employee_code: Optional[str] = Field(default=None)
     is_active: bool = Field(default=True, index=True)
     joining_date: datetime = Field(default_factory=local_now)
 
@@ -259,6 +286,12 @@ class User(SQLModel, table=True):
     """Authentication — user accounts with RBAC and admin approval."""
 
     __tablename__: ClassVar[str] = "users"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('Admin', 'Manager', 'Cashier', 'Accountant')",
+            name="ck_users_role",
+        ),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     name: str
@@ -266,6 +299,9 @@ class User(SQLModel, table=True):
     email: str = Field(index=True, unique=True)
     hashed_password: str
     department: str = Field(default="Pending")
+    # RBAC role. Allowed: "Admin", "Manager", "Cashier", "Accountant".
+    # Default "Cashier" is the least-privilege safe default.
+    role: str = Field(default="Cashier", index=True)
     is_approved: bool = Field(default=False)
     created_at: datetime = Field(default_factory=local_now)
 
@@ -291,6 +327,7 @@ class Customer(SQLModel, table=True):
     phone: Optional[str] = Field(default=None)
     address: Optional[str] = Field(default=None)
     company_name: Optional[str] = Field(default=None)
+    notes: Optional[str] = Field(default=None)
     created_at: datetime = Field(default_factory=local_now)
 
 
@@ -316,12 +353,17 @@ class ChatMessage(SQLModel, table=True):
     created_at: datetime = Field(default_factory=local_now)
 
 
-def save_chat_message(session_id: str, role: str, content: str, db_session: Session) -> None:
-    """Persist a single chat message. Caller is responsible for commit."""
+def save_chat_message(session_id: str, role: str, content: str, db_session: Session) -> ChatMessage:
+    """Persist a single chat message. Caller is responsible for commit.
+
+    Returns the saved ChatMessage so callers can read its DB id (populated by the
+    flush below) — e.g. to link an AI-feedback flag to a specific assistant turn.
+    """
     msg = ChatMessage(session_id=session_id, role=role, content=content)
     db_session.add(msg)
     # Flush so the PK is populated, but do NOT commit — caller owns the transaction.
     db_session.flush()
+    return msg
 
 
 def get_recent_chat_history(session_id: str, db_session: Session) -> list:
@@ -438,6 +480,119 @@ class BOMItem(SQLModel, table=True):
     finished_product_sku: str = Field(index=True)
     raw_material_sku: str = Field(index=True)
     quantity_per_unit: float
+    # The unit that quantity_per_unit is expressed in — e.g. 2.5 kg of steel per
+    # chair ⇒ unit_of_measure = "kg" (see unit_constants.VALID_UNITS).
+    unit_of_measure: str = Field(default=DEFAULT_UNIT)
+    created_at: Optional[datetime] = Field(default_factory=local_now)
+
+
+class UniversalCostConfig(SQLModel, table=True):
+    """
+    Single-row global default cost config (config_id = 1). Applied to any product
+    that has no ProductCostConfig row. Overridden per-product / per-batch by
+    ProductCostConfig. Seeded with one default row in init_db().
+    """
+
+    __tablename__: ClassVar[str] = "universal_cost_config"  # type: ignore[assignment]
+
+    config_id: Optional[int] = Field(default=None, primary_key=True)
+
+    # Cost components per unit (Rs.)
+    direct_labor_per_unit: float = Field(default=0.0)
+    moh_per_unit: float = Field(default=0.0)      # Manufacturing Overhead
+    sga_per_unit: float = Field(default=0.0)      # SG&A
+    logistics_per_unit: float = Field(default=0.0)
+
+    # Default target profit margin %
+    target_margin_pct: float = Field(default=30.0)
+
+    updated_at: Optional[datetime] = Field(default_factory=local_now)
+    updated_by_name: Optional[str] = Field(default=None)
+
+
+class ProductCostConfig(SQLModel, table=True):
+    """
+    Cost configuration per finished product SKU.
+    Defines how total unit cost is calculated when a batch is FINISHED.
+
+    Cost formula:
+      total_unit_cost = direct_material_cost (computed from BOM)
+                      + direct_labor_per_unit
+                      + moh_per_unit
+                      + sga_per_unit
+                      + logistics_per_unit
+
+    selling_price_formula:
+      selling_price = total_unit_cost * (1 + target_margin_pct / 100)
+    """
+
+    __tablename__: ClassVar[str] = "product_cost_configs"  # type: ignore[assignment]
+
+    config_id: Optional[int] = Field(default=None, primary_key=True)
+
+    # The finished product this config applies to. NOT unique: one product-level row
+    # (batch_id NULL) may coexist with per-batch override rows (batch_id set).
+    product_sku: str = Field(index=True)
+    product_name: str
+
+    # If set, this config is a one-time override for a single batch. If None, it is
+    # the product-level config used by all batches of this product.
+    batch_id: Optional[int] = Field(default=None, index=True)
+
+    # Direct Labor (DL) — wages per unit produced (Rs.)
+    direct_labor_per_unit: float = Field(default=0.0)
+
+    # Manufacturing Overhead (MOH) — factory rent, equipment, utilities per unit
+    moh_per_unit: float = Field(default=0.0)
+
+    # Selling General & Administrative (SG&A) — marketing, admin per unit
+    sga_per_unit: float = Field(default=0.0)
+
+    # Logistics & Fulfillment — packaging, shipping, warehousing per unit
+    logistics_per_unit: float = Field(default=0.0)
+
+    # Target profit margin percentage (e.g. 40 means 40% above total cost)
+    target_margin_pct: float = Field(default=30.0)
+
+    # Override: if set, use this fixed selling price instead of formula
+    fixed_selling_price: Optional[float] = Field(default=None)
+
+    created_at: Optional[datetime] = Field(default_factory=local_now)
+    updated_at: Optional[datetime] = Field(default_factory=local_now)
+
+
+class BatchCostBreakdown(SQLModel, table=True):
+    """
+    Actual cost record created when a production batch is marked FINISHED.
+    One row per completed batch — immutable audit record.
+    """
+
+    __tablename__: ClassVar[str] = "batch_cost_breakdowns"  # type: ignore[assignment]
+
+    breakdown_id: Optional[int] = Field(default=None, primary_key=True)
+    batch_id: int = Field(foreign_key="production_batches.batch_id", index=True)
+    product_sku: str = Field(index=True)
+    product_name: str
+    quantity_produced: int
+
+    # Cost components (per unit)
+    direct_material_cost_per_unit: float = Field(default=0.0)
+    direct_labor_per_unit: float = Field(default=0.0)
+    moh_per_unit: float = Field(default=0.0)
+    sga_per_unit: float = Field(default=0.0)
+    logistics_per_unit: float = Field(default=0.0)
+    total_cost_per_unit: float = Field(default=0.0)
+
+    # Totals for the whole batch
+    total_batch_cost: float = Field(default=0.0)
+
+    # Selling price set on inventory after this batch
+    selling_price_set: float = Field(default=0.0)
+    target_margin_pct: float = Field(default=0.0)
+
+    # Which config layer supplied the numbers: "universal" | "product" | "batch"
+    config_source: str = Field(default="universal")
+
     created_at: Optional[datetime] = Field(default_factory=local_now)
 
 
@@ -463,6 +618,8 @@ class ProductionBatch(SQLModel, table=True):
     product_sku: str = Field(index=True)
     product_name: str
     quantity_to_produce: int
+    # Unit of measure for the produced quantity (see unit_constants.VALID_UNITS).
+    unit_of_measure: str = Field(default=DEFAULT_UNIT)
     assigned_to: Optional[int] = Field(default=None, foreign_key="hr_employees.employee_id")
     assigned_to_name: Optional[str] = Field(default=None)
     deadline: Optional[DateType] = Field(default=None)
@@ -483,12 +640,18 @@ class Vendor(SQLModel, table=True):
 
     vendor_id: Optional[int] = Field(default=None, primary_key=True)
     name: str = Field(index=True)
+    contact_person: Optional[str] = Field(default=None)
     contact_email: Optional[str] = Field(default=None)
     contact_phone: Optional[str] = Field(default=None)
     lead_time_days: int = Field(default=7)
     address: Optional[str] = Field(default=None)
+    category: Optional[str] = Field(default=None)  # e.g. "Electronics", "Fabric"
     notes: Optional[str] = Field(default=None)
     is_active: bool = Field(default=True, index=True)
+    is_default: bool = Field(default=False)  # default vendor for auto-reorder
+    email_enabled: bool = Field(default=False)  # email reorder alerts (Brevo)
+    whatsapp_number: Optional[str] = Field(default=None)  # legacy — WhatsApp channel retired
+    whatsapp_enabled: bool = Field(default=False)  # legacy — kept for backfill, unused
     created_at: Optional[datetime] = Field(default_factory=local_now)
 
 
@@ -519,13 +682,56 @@ class PurchaseOrder(SQLModel, table=True):
     quantity: int = Field(default=0)
     unit_cost: float = Field(default=0.0)
     total_cost: float = Field(default=0.0)
+    unit_of_measure: str = Field(default="pcs")
     status: str = Field(default="DRAFT", index=True)
     is_auto_generated: bool = Field(default=False, index=True)
     expected_date: Optional[DateType] = Field(default=None)
     notes: Optional[str] = Field(default=None)
+    received_quantity: Optional[int] = Field(default=None)
     created_by: Optional[int] = Field(default=None, foreign_key="users.id")
+    created_by_name: Optional[str] = Field(default=None)
     created_at: Optional[datetime] = Field(default_factory=local_now)
     received_at: Optional[datetime] = Field(default=None)
+
+    # Email (Brevo) delivery tracking — set when a PO is advanced to SENT.
+    email_sent: bool = Field(default=False)
+    email_sent_at: Optional[datetime] = Field(default=None)
+    email_error: Optional[str] = Field(default=None)
+
+    # Legacy WhatsApp (WaSender) columns — channel retired, kept for backfill, unused.
+    wa_message_sent: bool = Field(default=False)
+    wa_message_id: Optional[str] = Field(default=None)
+    wa_sent_at: Optional[datetime] = Field(default=None)
+    wa_error: Optional[str] = Field(default=None)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# §1e  AI Feedback — append-only log of thumbs-down on AI chat responses
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class AIFeedback(SQLModel, table=True):
+    """Stores user feedback on AI responses. Every thumbs-down creates one row.
+
+    This is the continuous improvement dataset — flagged queries reveal which
+    intent classifications fail most often and which heuristics need work.
+    Rows are NEVER deleted — this is an append-only improvement log.
+    """
+    __tablename__: ClassVar[str] = "ai_feedback"  # type: ignore[assignment]
+
+    id:              Optional[int] = Field(default=None, primary_key=True)
+    message_id:      Optional[int] = Field(default=None)
+    # FK to chat_messages.id — soft ref (no hard FK so feedback survives message TTL cleanup)
+    session_id:      Optional[str] = Field(default=None, index=True)
+    user_id:         Optional[int] = Field(default=None, index=True)
+    user_name:       Optional[str] = Field(default=None)
+    user_query:      str            # the original user message
+    ai_response:     Optional[str] = Field(default=None)  # the AI's response text
+    intent_detected: Optional[str] = Field(default=None)  # read_db, modify_db, chat, etc.
+    target_table:    Optional[str] = Field(default=None)  # which table it tried to query
+    feedback_type:   str = Field(default="wrong_answer")
+    # wrong_answer | wrong_table | hallucinated | not_understood | other
+    user_comment:    Optional[str] = Field(default=None)  # optional free text
+    created_at:      datetime = Field(default_factory=local_now)
 
 
 # =============================================================================
@@ -540,13 +746,37 @@ DATABASE_URL: str = os.getenv(
     "postgresql+psycopg2://postgres:1234@localhost:5432/smartbiz_ai",
 )
 
-engine = create_engine(DATABASE_URL, echo=False)
+engine = create_engine(
+    DATABASE_URL,
+    echo=False,
+    pool_size=10,         # maintain 10 persistent connections
+    max_overflow=20,      # allow 20 extra temporary connections under load
+    pool_timeout=30,      # wait up to 30s for a connection before raising
+    pool_recycle=1800,    # recycle connections after 30 min (prevents stale conn)
+    pool_pre_ping=True,   # verify connections are alive before using them — critical
+                          # on Windows where idle PostgreSQL connections get dropped
+)
 
 
 def init_db() -> None:
     """Create all tables that don't already exist.  Safe to call repeatedly."""
     SQLModel.metadata.create_all(engine)
     with engine.begin() as conn:
+        # ── Unit of measure migrations ─────────────────────────────────────────
+        # Additive + backward-compatible: Postgres backfills existing rows with the
+        # DEFAULT ('pcs') on ADD COLUMN. No CHECK constraint — the valid unit list
+        # may grow, and validation is handled at the app layer (unit_constants).
+        for _uom_table in ("inventory_items", "raw_materials", "bom_items",
+                           "sale_records", "production_batches"):
+            conn.exec_driver_sql(
+                f"ALTER TABLE {_uom_table} ADD COLUMN IF NOT EXISTS "
+                f"unit_of_measure VARCHAR DEFAULT 'pcs'"
+            )
+            # Belt-and-suspenders for any pre-existing NULL/empty rows.
+            conn.exec_driver_sql(
+                f"UPDATE {_uom_table} SET unit_of_measure = 'pcs' "
+                f"WHERE unit_of_measure IS NULL OR unit_of_measure = ''"
+            )
         conn.exec_driver_sql(
             "ALTER TABLE finance_entries ADD COLUMN IF NOT EXISTS expense_category VARCHAR"
         )
@@ -583,6 +813,67 @@ def init_db() -> None:
         conn.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS ix_hr_employees_is_active ON hr_employees (is_active)"
         )
+        # ── Inventory: selling price + profit tracking ─────────────────────────
+        conn.exec_driver_sql(
+            "ALTER TABLE inventory_items ADD COLUMN IF NOT EXISTS "
+            "selling_price DOUBLE PRECISION"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE inventory_items ADD COLUMN IF NOT EXISTS "
+            "cost_of_goods_sold DOUBLE PRECISION"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE inventory_items ADD COLUMN IF NOT EXISTS "
+            "profit_margin_pct DOUBLE PRECISION"
+        )
+
+        # ── Sale records: profit per sale ──────────────────────────────────────
+        conn.exec_driver_sql(
+            "ALTER TABLE sale_records ADD COLUMN IF NOT EXISTS "
+            "cost_price DOUBLE PRECISION"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE sale_records ADD COLUMN IF NOT EXISTS "
+            "profit_amount DOUBLE PRECISION"
+        )
+
+        # ── Cost config: universal defaults + per-batch overrides ──────────────
+        # ProductCostConfig: allow per-batch rows (batch_id) and drop the old
+        # product_sku UNIQUE constraint so multiple rows per product can coexist.
+        conn.exec_driver_sql(
+            "ALTER TABLE product_cost_configs ADD COLUMN IF NOT EXISTS batch_id INTEGER"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE product_cost_configs "
+            "DROP CONSTRAINT IF EXISTS product_cost_configs_product_sku_key"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE product_cost_configs "
+            "DROP CONSTRAINT IF EXISTS uq_product_cost_configs_product_sku"
+        )
+        # BatchCostBreakdown: record which config layer supplied the numbers.
+        conn.exec_driver_sql(
+            "ALTER TABLE batch_cost_breakdowns ADD COLUMN IF NOT EXISTS "
+            "config_source VARCHAR DEFAULT 'universal'"
+        )
+        # Seed the single universal_cost_config row if the table is empty.
+        conn.exec_driver_sql(
+            "INSERT INTO universal_cost_config "
+            "(config_id, direct_labor_per_unit, moh_per_unit, "
+            "sga_per_unit, logistics_per_unit, target_margin_pct) "
+            "VALUES (1, 0.0, 0.0, 0.0, 0.0, 30.0) "
+            "ON CONFLICT (config_id) DO NOTHING"
+        )
+
+        # ── Vendors: WhatsApp ──────────────────────────────────────────────────
+        conn.exec_driver_sql(
+            "ALTER TABLE vendors ADD COLUMN IF NOT EXISTS "
+            "whatsapp_number VARCHAR"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE vendors ADD COLUMN IF NOT EXISTS "
+            "whatsapp_enabled BOOLEAN DEFAULT FALSE"
+        )
         # Supply-chain (vendors / purchase_orders) indexes — create_all builds the
         # tables; these add the lookup indexes the SCM queries rely on.
         conn.exec_driver_sql(
@@ -600,6 +891,42 @@ def init_db() -> None:
         conn.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS ix_purchase_orders_is_auto_generated "
             "ON purchase_orders (is_auto_generated)"
+        )
+        # ── SCM: additional vendor + PO fields (WaSender WhatsApp delivery tracking) ──
+        conn.exec_driver_sql("ALTER TABLE vendors ADD COLUMN IF NOT EXISTS contact_person VARCHAR")
+        conn.exec_driver_sql("ALTER TABLE vendors ADD COLUMN IF NOT EXISTS category VARCHAR")
+        conn.exec_driver_sql("ALTER TABLE vendors ADD COLUMN IF NOT EXISTS is_default BOOLEAN DEFAULT FALSE")
+        conn.exec_driver_sql("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS unit_of_measure VARCHAR DEFAULT 'pcs'")
+        conn.exec_driver_sql("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS received_quantity INTEGER")
+        conn.exec_driver_sql("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS created_by_name VARCHAR")
+        conn.exec_driver_sql("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS wa_message_sent BOOLEAN DEFAULT FALSE")
+        conn.exec_driver_sql("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS wa_message_id VARCHAR")
+        conn.exec_driver_sql("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS wa_sent_at TIMESTAMP")
+        conn.exec_driver_sql("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS wa_error VARCHAR")
+        # ── Brevo email notification channel (replaces WhatsApp) ──────────────
+        conn.exec_driver_sql("ALTER TABLE vendors ADD COLUMN IF NOT EXISTS email_enabled BOOLEAN DEFAULT FALSE")
+        conn.exec_driver_sql("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS email_sent BOOLEAN DEFAULT FALSE")
+        conn.exec_driver_sql("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS email_sent_at TIMESTAMP")
+        conn.exec_driver_sql("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS email_error VARCHAR")
+        # ── HR employee contact/extended fields ───────────────────────────────
+        conn.exec_driver_sql("ALTER TABLE hr_employees ADD COLUMN IF NOT EXISTS email VARCHAR")
+        conn.exec_driver_sql("ALTER TABLE hr_employees ADD COLUMN IF NOT EXISTS phone VARCHAR")
+        conn.exec_driver_sql("ALTER TABLE hr_employees ADD COLUMN IF NOT EXISTS address VARCHAR")
+        conn.exec_driver_sql("ALTER TABLE hr_employees ADD COLUMN IF NOT EXISTS employee_code VARCHAR")
+        # ── Customer notes ────────────────────────────────────────────────────
+        conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN IF NOT EXISTS notes VARCHAR")
+        # AI feedback log — lookup indexes for the admin stats aggregations.
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_ai_feedback_session_id ON ai_feedback (session_id)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_ai_feedback_intent_detected ON ai_feedback (intent_detected)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_ai_feedback_target_table ON ai_feedback (target_table)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_ai_feedback_created_at ON ai_feedback (created_at)"
         )
 
         # ═══════════════════════════════════════════════════════════════════════
@@ -821,6 +1148,29 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS ix_audit_log_created_at ON audit_log (created_at)"
         )
 
+        # users.role — four-value RBAC column (safe for existing databases)
+        conn.exec_driver_sql(
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR DEFAULT 'Cashier'"
+        )
+        # Migrate existing data: Admin department → Admin role; all others keep Cashier.
+        conn.exec_driver_sql(
+            "UPDATE users SET role = 'Admin' WHERE department = 'Admin' AND role = 'Cashier'"
+        )
+        # Backfill any NULL roles to the safe default before the constraint is added.
+        conn.exec_driver_sql(
+            "UPDATE users SET role = 'Cashier' WHERE role IS NULL"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE users DROP CONSTRAINT IF EXISTS ck_users_role"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE users ADD CONSTRAINT ck_users_role "
+            "CHECK (role IN ('Admin', 'Manager', 'Cashier', 'Accountant'))"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_users_role ON users (role)"
+        )
+
 
 def get_session() -> Session:
     """Return a new SQLModel session.  Caller is responsible for closing it,
@@ -852,6 +1202,7 @@ SCHEMA_DESCRIPTIONS: Dict[str, str] = {
         "  - quantity      (int, default 0)\n"
         "  - unit_cost     (float, default 0.0)\n"
         "  - reorder_level (int, default 10)\n"
+        "  - unit_of_measure (str, default 'pcs')\n"
         "  - batch_number  (str, optional — batch or lot identifier)\n"
         "  - expiry_date   (date, optional — ISO format YYYY-MM-DD)\n"
         "  - created_at    (datetime, auto-generated)\n"
@@ -863,6 +1214,7 @@ SCHEMA_DESCRIPTIONS: Dict[str, str] = {
         "  - item_id       (int, foreign key → inventory_items.item_id)\n"
         "  - customer_name (str, required)\n"
         "  - quantity_sold  (int, default 1)\n"
+        "  - unit_of_measure (str, default 'pcs')\n"
         "  - sale_price     (float, default 0.0)\n"
         "  - sale_date      (datetime, defaults to now)\n"
     ),

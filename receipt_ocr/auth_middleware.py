@@ -61,11 +61,40 @@ def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
     return payload
 
 
-def require_admin(current_user: dict = Depends(get_current_user)) -> dict:
-    """Allow only Admin-role tokens; raise 403 otherwise."""
-    if current_user.get("role") != "Admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin access required",
-        )
-    return current_user
+# Generic 403 message — deliberately does NOT name which roles are required, so
+# the API never leaks the role hierarchy to someone probing endpoints.
+_ACCESS_DENIED = "Access denied. Contact your Admin if you need access to this resource."
+
+
+def require_role(*allowed_roles: str):
+    """Dependency factory returning a FastAPI dependency that checks the token role.
+
+    Usage:  Depends(require_role("Admin", "Manager"))
+
+    Returns a *function* (not a value); FastAPI invokes it via Depends(). The role
+    is read from the stateless JWT, so a role change takes effect on the user's
+    NEXT login, not immediately.
+    """
+    def _checker(current_user: dict = Depends(get_current_user)) -> dict:
+        if current_user.get("role") not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=_ACCESS_DENIED,
+            )
+        return current_user
+    return _checker
+
+
+# ── Named dependency shortcuts (import these in main.py) ─────────────────────
+require_admin     = require_role("Admin")
+require_manager   = require_role("Admin", "Manager")
+require_finance   = require_role("Admin", "Manager", "Accountant")
+require_hr_read   = require_role("Admin", "Manager")
+require_sales     = require_role("Admin", "Manager", "Cashier")
+require_any_staff = require_role("Admin", "Manager", "Cashier", "Accountant")
+
+
+def user_has_role(current_user: dict, *roles: str) -> bool:
+    """True if current_user has one of *roles*. Use inside route bodies for
+    conditional data filtering (not as a blocking dependency)."""
+    return current_user.get("role") in roles

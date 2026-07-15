@@ -3,9 +3,12 @@
  * Supply Chain Management — vendors, purchase orders, an AI auto-reorder alert,
  * and a reorder forecast. Four tabs: Overview, Purchase Orders, Vendors, Forecast.
  *
+ * Vendor notifications go out by EMAIL (Brevo): advancing a PO to SENT emails the
+ * vendor the order if it has a contact email and email alerts enabled.
+ *
  * Visible to every logged-in user. Admin-only actions (advancing PO status, which
- * on RECEIVED restocks inventory + books an expense; manual auto-reorder) are hidden
- * for non-admins — the backend enforces this regardless.
+ * on RECEIVED restocks inventory + books an expense; manual auto-reorder; vendor
+ * add/edit/delete) are hidden for non-admins — the backend enforces this regardless.
  */
 
 import { useState, useEffect, useCallback, useMemo } from 'react';
@@ -23,11 +26,17 @@ import {
   HiOutlineClipboardDocumentList,
   HiOutlineChartBarSquare,
   HiOutlineBanknotes,
+  HiOutlineEnvelope,
+  HiOutlineTrash,
 } from 'react-icons/hi2';
 import {
   getScmKpis,
   getVendors,
-  createVendor,
+  createVendorFull,
+  updateVendor,
+  deleteVendor,
+  testVendorEmail,
+  getEmailStatus,
   getPurchaseOrders,
   createPurchaseOrder,
   updatePoStatus,
@@ -77,6 +86,7 @@ export default function SupplyChainPage() {
 
   const [vendors, setVendors] = useState([]);
   const [loadingVendors, setLoadingVendors] = useState(true);
+  const [emailConfigured, setEmailConfigured] = useState(null);  // null=unknown, false=not set
 
   // Forecast is LAZY — only fetched when its tab is first activated.
   const [forecast, setForecast] = useState([]);
@@ -86,6 +96,7 @@ export default function SupplyChainPage() {
   const [showNewPo, setShowNewPo] = useState(false);
   const [poPrefill, setPoPrefill] = useState(null);
   const [showNewVendor, setShowNewVendor] = useState(false);
+  const [editVendor, setEditVendor] = useState(null);
   const [reordering, setReordering] = useState(false);
 
   // ── Loaders ────────────────────────────────────────────────────────────
@@ -125,6 +136,9 @@ export default function SupplyChainPage() {
     loadKpis();
     loadPos();
     loadVendors();
+    getEmailStatus()
+      .then((res) => setEmailConfigured(res?.data?.configured ?? false))
+      .catch(() => setEmailConfigured(false));
   }, [loadKpis, loadPos, loadVendors]);
 
   // Lazy-load the forecast the first time its tab is opened.
@@ -154,6 +168,10 @@ export default function SupplyChainPage() {
         if (status === 'RECEIVED') {
           const r = res.data?.restocked;
           toast.success(`Received ${r?.quantity ?? po.quantity}x ${r?.item_name ?? po.item_name} — stock & finance updated`);
+        } else if (status === 'SENT') {
+          const email = res.data?.email;
+          if (email?.success) toast.success(`PO #${po.po_id} sent · ✅ Email delivered`);
+          else toast(`PO #${po.po_id} → SENT · ⚠️ ${email?.error || 'Email not enabled for this vendor'}`, { icon: '📦' });
         } else {
           toast.success(`PO #${po.po_id} → ${status}`);
         }
@@ -183,6 +201,13 @@ export default function SupplyChainPage() {
     } finally {
       setReordering(false);
     }
+  };
+
+  const removeVendor = async (v) => {
+    if (!window.confirm(`Deactivate vendor "${v.name}"?\n\nExisting purchase orders keep their vendor name.`)) return;
+    const res = await deleteVendor(v.vendor_id);
+    if (res.success) { toast.success(`"${v.name}" deactivated`); loadVendors(); loadKpis(); }
+    else toast.error(res.error || 'Failed to delete vendor');
   };
 
   const openNewPo = (prefill = null) => { setPoPrefill(prefill); setShowNewPo(true); };
@@ -244,6 +269,29 @@ export default function SupplyChainPage() {
           </button>
         </div>
       </div>
+
+      {/* Email not-configured banner */}
+      {emailConfigured === false && (
+        <div style={{
+          background: 'rgba(239,159,39,0.1)', border: '1px solid rgba(239,159,39,0.3)',
+          borderRadius: 10, padding: '12px 16px', marginBottom: 16,
+          display: 'flex', alignItems: 'center', gap: 12,
+        }}>
+          <span style={{ fontSize: 20 }}>⚠️</span>
+          <div>
+            <p style={{ color: '#EF9F27', fontWeight: 600, margin: 0 }}>Email not configured</p>
+            <p style={{ color: '#888780', fontSize: 13, margin: '4px 0 0' }}>
+              Purchase orders work normally, but vendor emails won't be sent. To enable, add{' '}
+              <code style={{ background: 'rgba(255,255,255,0.08)', padding: '1px 6px', borderRadius: 4 }}>BREVO_API_KEY</code> and{' '}
+              <code style={{ background: 'rgba(255,255,255,0.08)', padding: '1px 6px', borderRadius: 4 }}>BREVO_SENDER_EMAIL</code> to
+              the server <code>.env</code> and restart.
+              <a href="https://app.brevo.com/settings/keys/api" target="_blank" rel="noopener noreferrer" style={{ color: '#534AB7', marginLeft: 6 }}>
+                Get API key →
+              </a>
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* KPI strip */}
       <div className="scm-kpis">
@@ -323,7 +371,10 @@ export default function SupplyChainPage() {
         <VendorsTab
           vendors={vendors}
           loading={loadingVendors}
+          isAdmin={isAdmin}
           onAdd={() => setShowNewVendor(true)}
+          onEdit={(v) => setEditVendor(v)}
+          onDelete={removeVendor}
         />
       )}
 
@@ -345,9 +396,18 @@ export default function SupplyChainPage() {
       )}
 
       {showNewVendor && (
-        <NewVendorModal
+        <VendorModal
           onClose={() => setShowNewVendor(false)}
-          onCreated={() => { setShowNewVendor(false); loadVendors(); loadKpis(); }}
+          onSaved={() => { setShowNewVendor(false); loadVendors(); loadKpis(); }}
+        />
+      )}
+
+      {editVendor && (
+        <VendorModal
+          vendor={editVendor}
+          emailConfigured={emailConfigured}
+          onClose={() => setEditVendor(null)}
+          onSaved={() => { setEditVendor(null); loadVendors(); }}
         />
       )}
     </div>
@@ -451,6 +511,7 @@ function PurchaseOrdersTab({ pos, loading, isAdmin, filter, setFilter, search, s
                   <th style={{ textAlign: 'right' }}>Total</th>
                   <th>Target</th>
                   <th style={{ textAlign: 'center' }}>Status</th>
+                  <th style={{ textAlign: 'center' }}>Email</th>
                   {isAdmin && <th style={{ textAlign: 'center' }}>Actions</th>}
                 </tr>
               </thead>
@@ -471,6 +532,13 @@ function PurchaseOrdersTab({ pos, loading, isAdmin, filter, setFilter, search, s
                       <td style={{ textAlign: 'right' }}>{money(p.total_cost)}</td>
                       <td><span className="scm-target">{p.target_table === 'raw_materials' ? 'Raw Material' : 'Inventory'}</span></td>
                       <td style={{ textAlign: 'center' }}><PoStatusPill status={p.status} /></td>
+                      <td style={{ textAlign: 'center' }}>
+                        {p.email_sent
+                          ? <span style={{ color: '#34d399' }} title={p.email_sent_at || ''}>✅ Sent</span>
+                          : p.email_error
+                            ? <span style={{ color: '#f87171' }} title={p.email_error}>✗ Failed</span>
+                            : <span className="scm-muted">—</span>}
+                      </td>
                       {isAdmin && (
                         <td style={{ textAlign: 'center' }}>
                           <div className="scm-actions">
@@ -508,12 +576,22 @@ function PurchaseOrdersTab({ pos, loading, isAdmin, filter, setFilter, search, s
 // ===========================================================================
 // Vendors tab
 // ===========================================================================
-function VendorsTab({ vendors, loading, onAdd }) {
+function EmailAlertPill({ vendor }) {
+  if (vendor.email_enabled && vendor.contact_email) {
+    return <span title={vendor.contact_email} style={{ color: '#34d399' }}>✅ Email On</span>;
+  }
+  if (vendor.contact_email) {
+    return <span title={vendor.contact_email} className="scm-muted">⚪ Email Off</span>;
+  }
+  return <span style={{ color: '#EF9F27' }}>⚠️ No Email</span>;
+}
+
+function VendorsTab({ vendors, loading, isAdmin, onAdd, onEdit, onDelete }) {
   return (
     <>
       <div className="scm-controls">
         <span className="scm-count">{vendors.length} vendor{vendors.length !== 1 ? 's' : ''}</span>
-        <button className="scm-btn scm-btn-primary" onClick={onAdd}><HiOutlinePlus /> Add Vendor</button>
+        {isAdmin && <button className="scm-btn scm-btn-primary" onClick={onAdd}><HiOutlinePlus /> Add Vendor</button>}
       </div>
       <div className="scm-table-card card-static">
         {loading ? (
@@ -527,9 +605,12 @@ function VendorsTab({ vendors, loading, onAdd }) {
                 <tr>
                   <th style={{ width: 56 }}>#</th>
                   <th>Name</th>
-                  <th>Contact</th>
+                  <th>Email</th>
+                  <th>Category</th>
                   <th style={{ textAlign: 'right' }}>Lead time</th>
+                  <th style={{ textAlign: 'center' }}>Email Alerts</th>
                   <th style={{ textAlign: 'center' }}>Active</th>
+                  {isAdmin && <th style={{ textAlign: 'center' }}>Actions</th>}
                 </tr>
               </thead>
               <tbody>
@@ -537,19 +618,25 @@ function VendorsTab({ vendors, loading, onAdd }) {
                   <tr key={v.vendor_id}>
                     <td className="scm-cell-id">{v.vendor_id}</td>
                     <td className="scm-item-name">{v.name}</td>
-                    <td>
-                      <div className="scm-contact">
-                        {v.contact_email && <span>{v.contact_email}</span>}
-                        {v.contact_phone && <span className="scm-muted">{v.contact_phone}</span>}
-                        {!v.contact_email && !v.contact_phone && <span className="scm-muted">—</span>}
-                      </div>
-                    </td>
+                    <td>{v.contact_email || <span className="scm-muted">—</span>}</td>
+                    <td>{v.category || <span className="scm-muted">—</span>}</td>
                     <td style={{ textAlign: 'right' }}>{v.lead_time_days}d</td>
+                    <td style={{ textAlign: 'center' }}><EmailAlertPill vendor={v} /></td>
                     <td style={{ textAlign: 'center' }}>
                       {v.is_active
                         ? <span className="scm-status-pill" style={{ background: PO_STATUS_META.RECEIVED.bg, border: `1px solid ${PO_STATUS_META.RECEIVED.border}`, color: PO_STATUS_META.RECEIVED.color }}>Active</span>
                         : <span className="scm-muted">Inactive</span>}
                     </td>
+                    {isAdmin && (
+                      <td style={{ textAlign: 'center' }}>
+                        <div className="scm-actions">
+                          <button className="scm-mini scm-mini-blue" onClick={() => onEdit(v)}>Edit</button>
+                          <button className="scm-mini scm-mini-red" onClick={() => onDelete(v)} title="Deactivate vendor">
+                            <HiOutlineTrash />
+                          </button>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -651,6 +738,8 @@ function NewPoModal({ vendors, prefill, onClose, onCreated }) {
   };
 
   const lineTotal = (parseFloat(quantity) || 0) * (parseFloat(unitCost) || 0);
+  const selectedVendor = vendors.find((v) => String(v.vendor_id) === String(vendorId));
+  const emailPreview = selectedVendor && selectedVendor.email_enabled && selectedVendor.contact_email;
 
   const footer = (
     <>
@@ -706,8 +795,14 @@ function NewPoModal({ vendors, prefill, onClose, onCreated }) {
         </div>
         <label className="scm-field">
           <span>Notes</span>
-          <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="optional" />
+          <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="optional — included in the vendor email" />
         </label>
+        {emailPreview && (
+          <div style={{ border: '1px solid rgba(83,74,183,0.5)', background: 'rgba(83,74,183,0.08)', borderRadius: 8, padding: '10px 12px', fontSize: 13, color: '#b9b8cf' }}>
+            ✉️ An email will be sent to <strong style={{ color: '#e0dff5' }}>{selectedVendor.name}</strong>{' '}
+            (<span style={{ color: '#34d399' }}>{selectedVendor.contact_email}</span>) when this PO is advanced to <strong>Sent</strong>.
+          </div>
+        )}
         <div className="scm-line-total">
           <span>Line total</span>
           <strong>{money(lineTotal)}</strong>
@@ -718,16 +813,21 @@ function NewPoModal({ vendors, prefill, onClose, onCreated }) {
 }
 
 // ===========================================================================
-// New Vendor modal
+// Vendor modal — create or edit (email settings + test email)
 // ===========================================================================
-function NewVendorModal({ onClose, onCreated }) {
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [phone, setPhone] = useState('');
-  const [leadTime, setLeadTime] = useState(7);
-  const [address, setAddress] = useState('');
-  const [notes, setNotes] = useState('');
+function VendorModal({ vendor, emailConfigured, onClose, onSaved }) {
+  const isEdit = !!vendor;
+  const [name, setName] = useState(vendor?.name || '');
+  const [contactPerson, setContactPerson] = useState(vendor?.contact_person || '');
+  const [category, setCategory] = useState(vendor?.category || '');
+  const [email, setEmail] = useState(vendor?.contact_email || '');
+  const [phone, setPhone] = useState(vendor?.contact_phone || '');
+  const [leadTime, setLeadTime] = useState(vendor?.lead_time_days ?? 7);
+  const [address, setAddress] = useState(vendor?.address || '');
+  const [notes, setNotes] = useState(vendor?.notes || '');
+  const [emailEnabled, setEmailEnabled] = useState(!!vendor?.email_enabled);
   const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -736,51 +836,87 @@ function NewVendorModal({ onClose, onCreated }) {
     if (!lt || lt < 1) { toast.error('Lead time must be at least 1 day'); return; }
     setBusy(true);
     try {
-      const res = await createVendor({
+      const payload = {
         name: name.trim(),
+        contact_person: contactPerson.trim() || null,
+        category: category.trim() || null,
         contact_email: email.trim() || null,
         contact_phone: phone.trim() || null,
         lead_time_days: lt,
         address: address.trim() || null,
         notes: notes.trim() || null,
-      });
-      if (res.success) { toast.success('Vendor added'); onCreated(); }
-      else toast.error(res.error || 'Failed to add vendor');
+        email_enabled: !!emailEnabled && !!email.trim(),
+      };
+      const res = isEdit
+        ? await updateVendor(vendor.vendor_id, payload)
+        : await createVendorFull(payload);
+      if (res.success) { toast.success(isEdit ? 'Vendor updated' : 'Vendor added'); onSaved(); }
+      else toast.error(res.error || 'Failed to save vendor');
     } finally {
       setBusy(false);
     }
   };
 
+  const sendTest = async () => {
+    setTesting(true);
+    try {
+      const res = await testVendorEmail(vendor.vendor_id);
+      const er = res.data?.email_result || {};
+      if (res.success && er.success) toast.success(`Test email sent to ${res.data?.email || 'vendor'}`);
+      else toast.error(er.error || res.error || 'Email test failed');
+    } catch { toast.error('Network error during email test'); }
+    finally { setTesting(false); }
+  };
+
   const footer = (
     <>
       <button className="scm-btn scm-btn-ghost" onClick={onClose} disabled={busy}>Cancel</button>
-      <button className="scm-btn scm-btn-primary" onClick={submit} disabled={busy} form="new-vendor-form">
-        {busy ? <HiOutlineArrowPath className="spin" /> : <HiOutlinePlus />} Add Vendor
+      <button className="scm-btn scm-btn-primary" onClick={submit} disabled={busy} form="vendor-form">
+        {busy ? <HiOutlineArrowPath className="spin" /> : <HiOutlinePlus />} {isEdit ? 'Save' : 'Add Vendor'}
       </button>
     </>
   );
 
   return (
-    <Modal isOpen onClose={onClose} title="Add Vendor" footer={footer} size="md">
-      <form id="new-vendor-form" className="scm-form" onSubmit={submit}>
+    <Modal isOpen onClose={onClose} title={isEdit ? `Vendor — ${vendor.name}` : 'Add Vendor'} footer={footer} size="md">
+      <form id="vendor-form" className="scm-form" onSubmit={submit}>
         <label className="scm-field">
           <span>Name *</span>
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Acme Supplies" required />
         </label>
         <div className="scm-field-row">
           <label className="scm-field">
+            <span>Category</span>
+            <input value={category} onChange={(e) => setCategory(e.target.value)} placeholder="e.g. Electronics, Fabric" />
+          </label>
+          <label className="scm-field">
+            <span>Contact Person</span>
+            <input value={contactPerson} onChange={(e) => setContactPerson(e.target.value)} placeholder="optional" />
+          </label>
+        </div>
+        <div className="scm-field-row">
+          <label className="scm-field">
             <span>Email</span>
-            <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="optional" />
+            <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="vendor@example.com" />
           </label>
           <label className="scm-field">
             <span>Phone</span>
             <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="optional" />
           </label>
         </div>
-        <label className="scm-field" style={{ maxWidth: 200 }}>
-          <span>Lead Time (days) *</span>
-          <input type="number" min="1" value={leadTime} onChange={(e) => setLeadTime(e.target.value)} required />
-        </label>
+        <div className="scm-field-row">
+          <label className="scm-field" style={{ maxWidth: 200 }}>
+            <span>Lead Time (days) *</span>
+            <input type="number" min="1" value={leadTime} onChange={(e) => setLeadTime(e.target.value)} required />
+          </label>
+          <label className="scm-field" style={{ justifyContent: 'flex-end' }}>
+            <span>&nbsp;</span>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8, height: 38, color: '#b9b8cf' }}>
+              <input type="checkbox" checked={emailEnabled} onChange={(e) => setEmailEnabled(e.target.checked)} disabled={!email.trim()} />
+              <HiOutlineEnvelope /> Email vendor on reorder
+            </span>
+          </label>
+        </div>
         <label className="scm-field">
           <span>Address</span>
           <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="optional" />
@@ -789,6 +925,17 @@ function NewVendorModal({ onClose, onCreated }) {
           <span>Notes</span>
           <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="optional" />
         </label>
+        {isEdit && (
+          <>
+            <button type="button" className="scm-btn scm-btn-ghost" onClick={sendTest} disabled={testing || !email.trim()}>
+              {testing ? 'Sending…' : <><HiOutlineEnvelope /> Send Test Email</>}
+            </button>
+            <p className="scm-muted" style={{ fontSize: 12 }}>
+              Save first, then Test. Emails send only if the vendor has an address, alerts are enabled, and the
+              server has Brevo configured{emailConfigured === false ? ' (currently NOT configured)' : ''}.
+            </p>
+          </>
+        )}
       </form>
     </Modal>
   );

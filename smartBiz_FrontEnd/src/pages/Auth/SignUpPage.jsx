@@ -42,6 +42,15 @@ const COUNTRY_CODES = [
 
 const DEPARTMENTS = ['HR', 'Finance', 'Inventory', 'Sales'];
 
+// "Admin" is intentionally NOT selectable — it is assigned by an existing Admin
+// (or auto-granted to the very first user). The chosen role is a request the
+// approving Admin can override.
+const ROLES = [
+  { value: 'Cashier', label: 'Cashier / Sales Staff' },
+  { value: 'Manager', label: 'Manager / Operations' },
+  { value: 'Accountant', label: 'Accountant / Finance' },
+];
+
 const PASSWORD_RULES = [
   { label: 'Minimum 8 characters', test: (pw) => pw.length >= 8 },
   { label: 'At least 1 capital letter', test: (pw) => /[A-Z]/.test(pw) },
@@ -59,6 +68,7 @@ export default function SignUpPage() {
     password: '',
     confirmPassword: '',
     department: '',
+    role: 'Cashier',
   });
   const [countryCode, setCountryCode] = useState('+92');
   const [codeOpen, setCodeOpen] = useState(false);
@@ -66,7 +76,7 @@ export default function SignUpPage() {
   const [showCpw, setShowCpw] = useState(false);
   const [loading, setLoading] = useState(false);
 
-  if (isAuthenticated) return <Navigate to="/" replace />;
+  if (isAuthenticated) return <Navigate to="/app" replace />;
 
   const set = (field) => (e) => setForm((prev) => ({ ...prev, [field]: e.target.value }));
 
@@ -85,12 +95,13 @@ export default function SignUpPage() {
       email: form.email,
       password: form.password,
       department: form.department,
+      role: form.role,
     });
     setLoading(false);
 
     if (res.success) {
       toast.success(res.data.message, { duration: 5000 });
-      setForm({ name: '', contact_number: '', email: '', password: '', confirmPassword: '', department: '' });
+      setForm({ name: '', contact_number: '', email: '', password: '', confirmPassword: '', department: '', role: 'Cashier' });
     } else {
       toast.error(res.error || 'Sign up failed.');
     }
@@ -177,6 +188,16 @@ export default function SignUpPage() {
                 <option value="" disabled>Select department...</option>
                 {DEPARTMENTS.map((d) => (
                   <option key={d} value={d}>{d}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Role */}
+            <div className="login-input-group">
+              <label className="input-label">I am a...</label>
+              <select className="input login-select" value={form.role} onChange={set('role')} required>
+                {ROLES.map((r) => (
+                  <option key={r.value} value={r.value}>{r.label}</option>
                 ))}
               </select>
             </div>

@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, date
 from datetime import datetime as dt
 from tz_utils import local_now
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -33,7 +34,9 @@ from app import (
     execute_action,
 )
 from hitl_ui import validate_action_payload
-from database_agent import engine, init_db, User, HREmployee, AttendanceLog, Customer, get_password_hash, verify_password, get_session, save_chat_message, get_recent_chat_history, cleanup_old_chats
+from database_agent import engine, init_db, User, HREmployee, AttendanceLog, Customer, AIFeedback, get_password_hash, verify_password, get_session, save_chat_message, get_recent_chat_history, cleanup_old_chats
+from memory_service import should_store_as_memory, store_memory
+from unit_constants import VALID_UNITS, UNIT_LABELS, UNIT_GROUPS, DEFAULT_UNIT
 from sqlmodel import select, func, col
 from database_execution import lookup_unit_costs
 from db_utils import (
@@ -48,15 +51,37 @@ from db_utils import (
 from payroll_service import execute_monthly_payroll
 from finance_service import generate_profit_and_loss, get_top_products
 from admin_service import get_approved_leaves, update_user_profile, change_user_password
-from auth_middleware import create_access_token, get_current_user, require_admin
+from auth_middleware import (
+    create_access_token, get_current_user,
+    require_admin, require_manager, require_finance,
+    require_hr_read, require_sales, require_any_staff,
+    user_has_role,
+)
 import production_service
 import scm_service
+import cost_service
+import email_service
 import audit_service
-from database_agent import AuditLog
+import executive_service
+from chat_engine import generate_executive_summary
+from database_agent import AuditLog, SaleRecord, Vendor, PurchaseOrder, UniversalCostConfig, ProductCostConfig, BatchCostBreakdown
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 
 logger = logging.getLogger(__name__)
+
+
+def _daily_summary_job():
+    """Background job: regenerate the executive summary at 08:00 daily so the
+    morning's first dashboard load is served instantly from cache."""
+    try:
+        kpis = executive_service.get_all_kpis(range_key="week")
+        summary = generate_executive_summary(kpis)
+        with get_session() as db_session:
+            executive_service.cache_summary(summary, kpis, db_session)
+        logger.info("Daily executive summary regenerated at 08:00.")
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Daily executive summary job failed: %s", exc)
 
 
 # ============================================================================
@@ -67,6 +92,29 @@ logger = logging.getLogger(__name__)
 async def lifespan(application: FastAPI):
     logger.info("SmartBiz AI API starting up...")
     init_db()
+    # Brevo email configuration check — surfaces the most common setup miss.
+    if email_service.is_configured():
+        logger.info("Email: Brevo API configured — vendor PO emails enabled.")
+    else:
+        logger.warning(
+            "Email: BREVO_API_KEY/BREVO_SENDER_EMAIL not set — vendor reorder emails "
+            "are disabled (POs still work). Add them to .env to enable."
+        )
+    # Profile the system prompt once at startup so we can track its size over time.
+    try:
+        from chat_engine import profile_prompt_length
+        profile = profile_prompt_length()
+        by_size = profile.get("sections_by_size") or []
+        largest = f"{by_size[0][0]} ({by_size[0][1]} chars)" if by_size else "unknown"
+        logger.info(
+            "SmartBiz AI starting — LLM: %s via Groq API | "
+            "OCR: EasyOCR + LayoutLMv3 via HuggingFace | "
+            "Prompt: %d chars (~%d tokens). Largest section: %s",
+            "llama-3.3-70b-versatile",
+            profile["total_chars"], profile["estimated_tokens"], largest,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Prompt profiling failed: %s", e)
     # Seed the live grounding cache so chat has real entity names from the first
     # request (rather than starting empty). Never blocks startup — fully guarded.
     try:
@@ -82,6 +130,7 @@ async def lifespan(application: FastAPI):
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
         from apscheduler.triggers.interval import IntervalTrigger
+        from apscheduler.triggers.cron import CronTrigger
         scheduler = BackgroundScheduler(timezone="UTC")  # explicit tz — avoids tzlocal issues
         scheduler.add_job(
             scm_service.run_auto_reorder,   # the job itself never raises
@@ -91,9 +140,18 @@ async def lifespan(application: FastAPI):
             max_instances=1,
             coalesce=True,
         )
+        # Track D: regenerate the executive summary every morning at 08:00 Karachi time
+        # so the first page load of the day is served instantly from cache.
+        scheduler.add_job(
+            _daily_summary_job,
+            trigger=CronTrigger(hour=8, minute=0, timezone="Asia/Karachi"),
+            id="daily_executive_summary",
+            replace_existing=True,
+            misfire_grace_time=3600,
+        )
         scheduler.start()
         application.state.scheduler = scheduler
-        logger.info("Auto-reorder scheduler started (every 24h).")
+        logger.info("Schedulers started (auto-reorder 24h + daily executive summary 08:00 PKT).")
     except Exception as exc:  # noqa: BLE001
         logger.warning("Auto-reorder scheduler failed to start (continuing without it): %s", exc)
 
@@ -179,6 +237,26 @@ app.add_middleware(AuditContextMiddleware)
 
 
 # ============================================================================
+# Request timing — logs duration of chat requests. Registered LAST so it is the
+# OUTERMOST middleware (Starlette wraps later-added middleware around earlier
+# ones), meaning it measures the TOTAL time including AuditContextMiddleware.
+# ============================================================================
+
+@app.middleware("http")
+async def log_request_timing(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = (time.perf_counter() - start) * 1000
+    if "/api/chat" in str(request.url):
+        logger.info(
+            "REQUEST: %s %s -> %d in %.0fms",
+            request.method, request.url.path,
+            response.status_code, duration_ms,
+        )
+    return response
+
+
+# ============================================================================
 # Request / Response Models
 # ============================================================================
 
@@ -186,6 +264,17 @@ class ChatRequest(BaseModel):
     message: str
     history: list[dict] = []
     session_id: str = "default_user"
+
+
+class ChatFeedbackRequest(BaseModel):
+    message_id:      int | None = None
+    session_id:      str
+    user_query:      str
+    ai_response:     str | None = None
+    intent_detected: str | None = None
+    target_table:    str | None = None
+    feedback_type:   str = "wrong_answer"
+    user_comment:    str | None = None
 
 
 class ExecuteActionRequest(BaseModel):
@@ -203,6 +292,7 @@ class UserCreate(BaseModel):
     email: str
     password: str
     department: str = "Pending"
+    role: str = "Cashier"  # client requests a role; Admin can override at approval
 
 
 def _ok(data: Any) -> dict:
@@ -229,7 +319,7 @@ def _serialize_row(row: dict) -> dict:
 async def upload_receipt(
     file: UploadFile = File(...),
     command: str = Form(""),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_sales),
 ):
     """Full receipt pipeline: OCR -> Agent -> pending action payload."""
     try:
@@ -270,11 +360,35 @@ async def upload_receipt(
 # POST /api/chat
 # ============================================================================
 
+# Generic 403 detail (does not reveal the role hierarchy).
+_ACCESS_DENIED = "Access denied. Contact your Admin if you need access to this resource."
+
+# Role-agnostic chat denial (does not reveal the role hierarchy).
+_CHAT_DENY = (
+    "You don't have access to that information with your current role. "
+    "Please contact your Admin if you need access to this data."
+)
+
+# Assistant responses containing any of these are clarifying questions — shown in
+# the UI but NOT persisted to chat_messages, so they can't re-poison routing after
+# a page reload (see the /api/chat save block).
+_CLARIFICATION_MARKERS = (
+    "should i add", "finished good or raw material", "which record",
+    "which field would you like", "please specify", "could you clarify",
+    "can you provide more detail", "which table", "what quantity",
+)
+
+
 @app.post("/api/chat")
-async def chat(body: ChatRequest, current_user: dict = Depends(get_current_user)):
+async def chat(
+    body: ChatRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_any_staff),
+):
     """Chat with the SmartBiz AI assistant."""
     try:
         session_id = body.session_id or "default_user"
+        role = current_user.get("role", "Cashier")
 
         with get_session() as db_session:
             # Prune messages older than 48 hours (lightweight — runs on every request)
@@ -287,7 +401,12 @@ async def chat(body: ChatRequest, current_user: dict = Depends(get_current_user)
             payload = result.get("payload", {})
             special = payload.get("special_action") if isinstance(payload, dict) else None
 
-            if special == "run_payroll":
+            # Special actions carry no target_table — guard them by role explicitly.
+            if special == "run_payroll" and not user_has_role(current_user, "Admin"):
+                result = {"intent": "chat", "response": _CHAT_DENY}
+            elif special == "generate_pl" and not user_has_role(current_user, "Admin", "Manager", "Accountant"):
+                result = {"intent": "chat", "response": _CHAT_DENY}
+            elif special == "run_payroll":
                 month = int(payload.get("month", local_now().month))
                 year = int(payload.get("year", local_now().year))
                 with get_session() as payroll_session:
@@ -338,6 +457,16 @@ async def chat(body: ChatRequest, current_user: dict = Depends(get_current_user)
                     "table_data": pl["table_data"],
                 }
 
+        # Role-aware data shield: never let restricted-table data reach a restricted
+        # role via chat, even if the underlying query technically succeeded.
+        _tt = result.get("target_table")
+        if _tt:
+            _cashier_block = {"hr_employees", "finance_entries", "purchase_orders",
+                              "vendors", "raw_materials", "production_batches", "audit_log", "users"}
+            _accountant_block = {"hr_employees", "production_batches", "raw_materials", "vendors"}
+            if (role == "Cashier" and _tt in _cashier_block) or (role == "Accountant" and _tt in _accountant_block):
+                result = {"intent": "chat", "response": _CHAT_DENY}
+
         result_dict: dict[str, Any] = dict(result)
 
         with get_session() as db_session:
@@ -347,10 +476,40 @@ async def chat(body: ChatRequest, current_user: dict = Depends(get_current_user)
             # Persist user turn and assistant turn in the same txn
             save_chat_message(session_id=session_id, role="user",
                               content=body.message, db_session=db_session)
-            if result_dict.get("intent") in ("chat", "read_db", "system_file"):
-                save_chat_message(session_id=session_id, role="assistant",
-                                  content=result_dict.get("response", ""), db_session=db_session)
+            # Do NOT persist clarifying questions ("Should I add as Finished Good or
+            # Raw Material?", "Which record...?"). They are shown in the UI but must
+            # not survive into hydrated history, where they could re-poison routing
+            # after a page reload. (open_form/modify_db previews are already excluded.)
+            _resp_text = (result_dict.get("response") or "")
+            _is_clarification = any(
+                m in _resp_text.lower() for m in _CLARIFICATION_MARKERS
+            )
+            if result_dict.get("intent") in ("chat", "read_db", "system_file") \
+                    and not _is_clarification:
+                saved_assistant = save_chat_message(
+                    session_id=session_id, role="assistant",
+                    content=_resp_text, db_session=db_session)
+                # Expose the assistant row's DB id so the frontend can attach a
+                # thumbs-down flag to this specific response. id is populated by
+                # the flush inside save_chat_message (pre-commit).
+                result_dict["message_id"] = saved_assistant.id
             db_session.commit()
+
+        # Phase 3.2: fire-and-forget long-term memory storage. Runs AFTER the HTTP
+        # response is sent (BackgroundTasks), so it adds zero user-visible latency.
+        # store_memory opens its own DB connection — safe once the request session
+        # above has closed. Fully guarded: memory is never allowed to fail the chat.
+        try:
+            should, content, source_type = should_store_as_memory(body.message, result_dict)
+            if should and content:
+                background_tasks.add_task(
+                    store_memory,
+                    content=content,
+                    source_type=source_type,
+                    session_id=session_id,
+                )
+        except Exception:  # noqa: BLE001
+            pass
 
         return _ok(result_dict)
     except Exception as exc:
@@ -364,7 +523,7 @@ async def chat(body: ChatRequest, current_user: dict = Depends(get_current_user)
 
 
 @app.get("/api/chat/history/{session_id}")
-def get_chat_history(session_id: str, current_user: dict = Depends(get_current_user)):
+def get_chat_history(session_id: str, current_user: dict = Depends(require_any_staff)):
     """Return chat messages from the last 48 hours for the given session."""
     with get_session() as db_session:
         messages = get_recent_chat_history(session_id=session_id, db_session=db_session)
@@ -372,11 +531,118 @@ def get_chat_history(session_id: str, current_user: dict = Depends(get_current_u
 
 
 # ============================================================================
+# AI Feedback — thumbs-down on an AI response (append-only improvement log)
+# ============================================================================
+
+@app.post("/api/chat/feedback")
+def submit_chat_feedback(body: ChatFeedbackRequest, current_user: dict = Depends(require_any_staff)):
+    """Record one thumbs-down flag. Lightweight single insert — responds instantly."""
+    with get_session() as session:
+        feedback = AIFeedback(
+            message_id      = body.message_id,
+            session_id      = body.session_id,
+            user_id         = int(current_user["sub"]),
+            user_name       = current_user.get("name"),
+            user_query      = body.user_query,
+            ai_response     = body.ai_response,
+            intent_detected = body.intent_detected,
+            target_table    = body.target_table,
+            feedback_type   = body.feedback_type,
+            user_comment    = body.user_comment,
+        )
+        session.add(feedback)
+        session.commit()
+    return _ok({"flagged": True, "message": "Thank you — this helps improve SmartBiz AI."})
+
+
+@app.get("/api/chat/feedback/stats")
+def chat_feedback_stats(days: int = 30, current_user: dict = Depends(require_admin)):
+    """Aggregated feedback patterns for the Admin AI-Feedback dashboard."""
+    days = max(1, min(int(days), 365))
+    with get_session() as session:
+        conn = session.connection()
+        window = f"created_at >= NOW() - INTERVAL '{days} days'"
+
+        total_flags = conn.exec_driver_sql(
+            f"SELECT COUNT(*) FROM ai_feedback WHERE {window}"
+        ).scalar() or 0
+
+        def grouped(column: str) -> list[dict]:
+            rows = conn.exec_driver_sql(
+                f"SELECT {column} AS label, COUNT(*) AS count FROM ai_feedback "
+                f"WHERE {window} GROUP BY {column} ORDER BY count DESC"
+            ).fetchall()
+            return [{"label": r[0], "count": r[1]} for r in rows]
+
+        by_feedback_type = grouped("feedback_type")
+        by_intent        = grouped("intent_detected")
+        by_target_table  = grouped("target_table")
+
+        most_flagged = conn.exec_driver_sql(
+            f"SELECT user_query, COUNT(*) AS times_flagged, MAX(created_at) AS last_flagged "
+            f"FROM ai_feedback WHERE {window} "
+            f"GROUP BY user_query ORDER BY times_flagged DESC LIMIT 20"
+        ).fetchall()
+        most_flagged_queries = [
+            {"user_query": r[0], "times_flagged": r[1],
+             "last_flagged": r[2].isoformat() if r[2] else None}
+            for r in most_flagged
+        ]
+
+        recent = conn.exec_driver_sql(
+            "SELECT id, message_id, session_id, user_id, user_name, user_query, "
+            "ai_response, intent_detected, target_table, feedback_type, user_comment, created_at "
+            "FROM ai_feedback ORDER BY created_at DESC LIMIT 10"
+        ).fetchall()
+        recent_flags = [
+            {
+                "id": r[0], "message_id": r[1], "session_id": r[2], "user_id": r[3],
+                "user_name": r[4], "user_query": r[5], "ai_response": r[6],
+                "intent_detected": r[7], "target_table": r[8], "feedback_type": r[9],
+                "user_comment": r[10], "created_at": r[11].isoformat() if r[11] else None,
+            }
+            for r in recent
+        ]
+
+    return _ok({
+        "period_days": days,
+        "total_flags": total_flags,
+        "by_feedback_type": by_feedback_type,
+        "by_intent": by_intent,
+        "by_target_table": by_target_table,
+        "most_flagged_queries": most_flagged_queries,
+        "recent_flags": recent_flags,
+    })
+
+
+# ============================================================================
+# Health checks — DB connectivity (public) + LLM circuit breaker (admin)
+# ============================================================================
+
+@app.get("/api/health/db")
+def health_db():
+    """PUBLIC — monitoring systems need DB status without a token."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"status": "ok", "database": "connected"}
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "database": "unreachable", "detail": str(e)}
+
+
+@app.get("/api/health/llm")
+def health_llm(current_user: dict = Depends(require_admin)):
+    """Admin — current state of the Qwen LLM circuit breaker."""
+    from chat_engine import _llm_breaker
+    return _llm_breaker.state()
+
+
+# ============================================================================
 # GET /api/inventory/alerts
 # ============================================================================
 
 @app.get("/api/inventory/alerts")
-def get_inventory_alerts(current_user: dict = Depends(get_current_user)):
+def get_inventory_alerts(current_user: dict = Depends(require_any_staff)):
     """Return merged expiry + low-stock alerts for the UI notification bar.
 
     Expiry alerts are sorted nearest-first and appear before low-stock alerts
@@ -409,13 +675,17 @@ def get_raw_materials_alerts(current_user: dict = Depends(get_current_user)):
 # ============================================================================
 
 @app.post("/api/execute-action")
-async def execute_confirmed(body: ExecuteActionRequest, current_user: dict = Depends(get_current_user)):
+async def execute_confirmed(body: ExecuteActionRequest, current_user: dict = Depends(require_sales)):
     """Execute a user-confirmed HITL action payload."""
     try:
         payload = body.payload
+        role = current_user.get("role", "Cashier")
 
         # ── Production order (Track B3): dedicated HITL action ───────────────
         if isinstance(payload, dict) and payload.get("action_type") == "create_production_batch":
+            # Cashiers may only confirm sales — production is Manager/Admin.
+            if role == "Cashier":
+                raise HTTPException(status_code=403, detail=_ACCESS_DENIED)
             p = payload.get("payload", payload)
             deadline = None
             if p.get("deadline"):
@@ -442,6 +712,23 @@ async def execute_confirmed(body: ExecuteActionRequest, current_user: dict = Dep
             raise HTTPException(status_code=400, detail=validation["message"])
 
         cleaned = validation["payload"]
+
+        # ── Table-level write restrictions by role ───────────────────────────
+        # cleaned is a single action dict or a list of them; check every action.
+        for _act in (cleaned if isinstance(cleaned, list) else [cleaned]):
+            if not isinstance(_act, dict):
+                continue
+            target = _act.get("target_table", "")
+            # Cashiers may only write to sale_records via HITL confirm.
+            if role == "Cashier" and target not in ("sale_records",):
+                raise HTTPException(status_code=403, detail=_ACCESS_DENIED)
+            # Only Admin may modify employee salary fields.
+            if role == "Manager" and target == "hr_employees":
+                changed = set((_act.get("data") or {}).keys()) | set((_act.get("new_data") or {}).keys())
+                if changed & {"salary", "base_salary"}:
+                    raise HTTPException(status_code=403,
+                                        detail="Only Admin can modify employee salary data.")
+
         result = execute_action(cleaned)
         return _ok(result)
 
@@ -456,13 +743,46 @@ async def execute_confirmed(body: ExecuteActionRequest, current_user: dict = Dep
 # GET /api/data/{table}
 # ============================================================================
 
+# Per-table read access by role. A table absent from this map is readable by any
+# approved staff. This is the table-level layer on top of the route dependency.
+TABLE_ROLE_MAP: dict[str, list[str]] = {
+    "users":              ["Admin"],
+    "audit_log":          ["Admin"],
+    "chat_memories":      ["Admin"],
+    "hr_employees":       ["Admin", "Manager"],
+    "leave_requests":     ["Admin", "Manager"],
+    "attendance_logs":    ["Admin", "Manager"],
+    "raw_materials":      ["Admin", "Manager"],
+    "production_batches": ["Admin", "Manager"],
+    "bom_items":          ["Admin", "Manager"],
+    "vendors":            ["Admin", "Manager", "Accountant"],
+    "finance_entries":    ["Admin", "Manager", "Accountant"],
+    "purchase_orders":    ["Admin", "Manager", "Accountant"],
+    "sale_records":       ["Admin", "Manager", "Accountant"],
+    "inventory_items":    ["Admin", "Manager", "Cashier", "Accountant"],
+    "customers":          ["Admin", "Manager", "Cashier", "Accountant"],
+    "chat_messages":      ["Admin", "Manager", "Cashier", "Accountant"],
+}
+
+
 @app.get("/api/data/{table}")
-async def get_data(table: str, search: str = "", current_user: dict = Depends(get_current_user)):
+async def get_data(table: str, search: str = "", current_user: dict = Depends(require_any_staff)):
     """Fetch rows from an ERP table as JSON array."""
     if table not in ALLOWED_TABLES:
         raise HTTPException(
             status_code=400,
             detail="Unknown table. Allowed: " + str(sorted(ALLOWED_TABLES)),
+        )
+
+    # ── Table-level role enforcement ─────────────────────────────────────────
+    user_role = current_user.get("role", "Cashier")
+    allowed_roles_for_table = TABLE_ROLE_MAP.get(table)
+    if allowed_roles_for_table and user_role not in allowed_roles_for_table:
+        # Names the table + the caller's own role (no hierarchy leaked).
+        raise HTTPException(
+            status_code=403,
+            detail=f"Your role ({user_role}) does not have access to {table}. "
+                   f"Contact your Admin if you need this data.",
         )
 
     try:
@@ -496,6 +816,20 @@ async def get_data(table: str, search: str = "", current_user: dict = Depends(ge
             rows = result.fetchall()
 
         data = [_serialize_row(dict(zip(col_names, row))) for row in rows]
+
+        # ── Column filtering for sensitive tables ────────────────────────────
+        # Managers may see WHO the employees are but never their salary figures —
+        # only Admin sees salary data. This blocks salary harvesting via the API.
+        if table == "hr_employees" and user_role == "Manager":
+            data = [
+                {k: v for k, v in row.items()
+                 if k not in ("salary", "base_salary", "hashed_password")}
+                for row in data
+            ]
+        # hashed_password must NEVER leave the server, even for Admin reading users.
+        if table == "users":
+            data = [{k: v for k, v in row.items() if k != "hashed_password"} for row in data]
+
         return _ok(data)
 
     except Exception as exc:
@@ -520,12 +854,15 @@ async def login(body: LoginRequest):
         if not user.is_approved:
             raise HTTPException(status_code=403, detail="Your account is pending admin approval.")
 
-        # Role is derived from department (users table has no role column).
-        role = "Admin" if user.department == "Admin" else "Employee"
+        # Use the role column directly — set at signup or by admin assignment.
+        # NOTE: role is baked into the (stateless) JWT, so an admin's role change
+        # for a user takes effect on that user's NEXT login, not immediately.
+        role = user.role  # "Admin" | "Manager" | "Cashier" | "Accountant"
         access_token = create_access_token({
             "sub": str(user.id),
             "role": role,
             "name": user.name,
+            "department": user.department,
         })
 
         return _ok({
@@ -561,10 +898,14 @@ async def signup(body: UserCreate):
         if user_count == 0:
             # First user becomes Admin, auto-approved
             department = "Admin"
+            role = "Admin"
             is_approved = True
             msg = "Admin account created successfully."
         else:
             department = body.department if body.department and body.department != "Pending" else "Pending"
+            # Default to Cashier (least privilege) if an invalid/missing role is requested.
+            # "Admin" can never be self-assigned at signup.
+            role = body.role if body.role in ("Manager", "Cashier", "Accountant") else "Cashier"
             is_approved = False
             msg = "Account created successfully. Please wait for Admin approval."
 
@@ -574,6 +915,7 @@ async def signup(body: UserCreate):
             email=body.email,
             hashed_password=get_password_hash(body.password),
             department=department,
+            role=role,
             is_approved=is_approved,
         )
         session.add(new_user)
@@ -585,6 +927,7 @@ async def signup(body: UserCreate):
             "name": new_user.name,
             "email": new_user.email,
             "department": new_user.department,
+            "role": new_user.role,
             "is_approved": new_user.is_approved,
             "message": msg,
         })
@@ -606,6 +949,7 @@ async def get_pending_users(current_user: dict = Depends(require_admin)):
                 "name": u.name,
                 "email": u.email,
                 "department": u.department,
+                "role": u.role,  # requested role — admin can override at approval
                 "contact_number": u.contact_number,
                 "created_at": u.created_at.isoformat() if u.created_at else None,
             }
@@ -634,6 +978,51 @@ async def approve_user(user_id: int, current_user: dict = Depends(require_admin)
         )
         session.commit()
         return _ok({"message": f"User '{user.name}' has been approved."})
+
+
+# ============================================================================
+# PATCH /api/admin/users/{user_id}/role  (Admin only)
+# ============================================================================
+
+class RoleUpdateBody(BaseModel):
+    role: str
+
+
+@app.patch("/api/admin/users/{user_id}/role")
+async def update_user_role(user_id: int, body: RoleUpdateBody, current_user: dict = Depends(require_admin)):
+    """Change a user's RBAC role. Admin only. Takes effect on the user's next login
+    (role is baked into the stateless JWT)."""
+    new_role = (body.role or "").strip()
+    if new_role not in ("Admin", "Manager", "Cashier", "Accountant"):
+        raise HTTPException(status_code=422, detail="Invalid role.")
+
+    if user_id == int(current_user["sub"]):
+        raise HTTPException(status_code=400, detail="You cannot change your own role.")
+
+    with get_session() as session:
+        user = session.get(User, user_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found.")
+        old_role = user.role
+        user.role = new_role
+        audit_service.write_audit(
+            action="USER_ROLE_CHANGED", module="auth", target_table="users",
+            target_id=user_id,
+            description=f"Role changed for '{user.name}': {old_role} → {new_role} by '{current_user.get('name')}'",
+            before_state={"user_id": user_id, "role": old_role},
+            after_state={"user_id": user_id, "role": new_role, "changed_by": current_user.get("name")},
+            session=session,
+        )
+        session.commit()
+        session.refresh(user)
+        return _ok({
+            "id": user.id,
+            "name": user.name,
+            "email": user.email,
+            "department": user.department,
+            "role": user.role,
+            "is_approved": user.is_approved,
+        })
 
 
 # ============================================================================
@@ -685,7 +1074,7 @@ async def get_audit_log(
 # ============================================================================
 
 @app.get("/api/dashboard-stats")
-async def dashboard_stats(current_user: dict = Depends(get_current_user)):
+async def dashboard_stats(current_user: dict = Depends(require_any_staff)):
     """Aggregated stats for the React dashboard — all from live DB."""
     from datetime import timedelta
     try:
@@ -773,7 +1162,8 @@ async def dashboard_stats(current_user: dict = Depends(get_current_user)):
 
             activities.sort(key=lambda a: a["timestamp"], reverse=True)
 
-        return _ok({
+        role = current_user.get("role", "Cashier")
+        full = {
             "kpis": {
                 "inventory_count": inv_count,
                 "sales_today": sales_today,
@@ -784,12 +1174,88 @@ async def dashboard_stats(current_user: dict = Depends(get_current_user)):
             "top_inventory": top_inventory,
             "expense_categories": expense_cats,
             "activities": activities[:10],
-        })
+        }
+
+        # ── Role-aware dashboard scoping ─────────────────────────────────────
+        if role == "Cashier":
+            # Only operational KPIs — no revenue/expense/payroll/finance analytics.
+            return _ok({
+                "kpis": {"inventory_count": inv_count, "sales_today": sales_today},
+                "top_inventory": top_inventory,
+                "sales_trend": [],
+                "expense_categories": [],
+                "activities": [a for a in activities if a.get("type") != "finance"][:10],
+            })
+        if role == "Accountant":
+            # Full finance view, but no HR payroll / employee headcount.
+            kpis = {k: v for k, v in full["kpis"].items() if k != "employee_count"}
+            return _ok({**full, "kpis": kpis})
+        # Admin and Manager get the full dashboard.
+        return _ok(full)
 
     except Exception as exc:
         logger.exception("dashboard-stats failed")
         raise HTTPException(status_code=500, detail=str(exc))
 
+
+# ============================================================================
+# Track D — Executive Reporting & Productivity
+# Auth: require_finance (Admin, Manager, Accountant — NOT Cashier).
+# ============================================================================
+
+@app.get("/api/executive/kpis")
+async def executive_kpis(range: str = "week", current_user: dict = Depends(require_finance)):
+    """Cross-module KPI bundle. range: today | week | month | last_month."""
+    try:
+        return _ok(executive_service.get_all_kpis(range_key=range))
+    except Exception as exc:
+        logger.exception("executive_kpis failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/executive/kpis/trend")
+async def executive_trend(range: str = "week", current_user: dict = Depends(require_finance)):
+    """Per-day labor-efficiency series for the chart. [] when no production data."""
+    try:
+        start, end = executive_service._resolve_date_range(range)
+        return _ok({"trend": executive_service.get_labor_efficiency_trend(start, end)})
+    except Exception as exc:
+        logger.exception("executive_trend failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/executive/summary")
+async def get_executive_summary(range: str = "week", current_user: dict = Depends(require_finance)):
+    """Cached AI summary if < 6h old, else regenerate. range applies on regeneration."""
+    try:
+        with get_session() as db_session:
+            cached = executive_service.get_cached_summary(db_session)
+            if cached:
+                return _ok(cached)
+            kpis = executive_service.get_all_kpis(range_key=range)
+            summary = generate_executive_summary(kpis)
+            executive_service.cache_summary(summary, kpis, db_session)
+            return _ok({"summary": summary, "cached_at": local_now().isoformat(), "from_cache": False})
+    except Exception as exc:
+        logger.exception("get_executive_summary failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/executive/summary/regenerate")
+async def regenerate_executive_summary(range: str = "week", current_user: dict = Depends(require_admin)):
+    """Force a fresh summary regardless of cache age. Admin only."""
+    try:
+        kpis = executive_service.get_all_kpis(range_key=range)
+        summary = generate_executive_summary(kpis)
+        with get_session() as db_session:
+            executive_service.cache_summary(summary, kpis, db_session)
+        return _ok({
+            "summary": summary, "cached_at": local_now().isoformat(),
+            "from_cache": False, "regenerated": True,
+        })
+    except Exception as exc:
+        logger.exception("regenerate_executive_summary failed")
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 # ============================================================================
@@ -797,15 +1263,30 @@ async def dashboard_stats(current_user: dict = Depends(get_current_user)):
 # ============================================================================
 
 @app.get("/api/hr/employee/{employee_id}")
-async def get_employee_by_id(employee_id: int):
-    """Fetch a single HR employee by primary key."""
+async def get_employee_by_id(employee_id: int, current_user: dict = Depends(require_any_staff)):
+    """Fetch a single HR employee by primary key.
+
+    Admin/Manager may view any record. Cashier/Accountant may only view their
+    OWN record (there is no users↔hr_employees FK, so we match the token name).
+    """
     with get_session() as session:
         employee = session.exec(
             select(HREmployee).where(HREmployee.employee_id == employee_id)
         ).first()
         if not employee:
             raise HTTPException(status_code=404, detail=f"No employee found with id={employee_id}")
-        return _ok(employee.dict())
+
+        if user_has_role(current_user, "Cashier", "Accountant"):
+            token_name = (current_user.get("name") or "").strip().lower()
+            if (employee.full_name or "").strip().lower() != token_name:
+                raise HTTPException(status_code=403, detail=_ACCESS_DENIED)
+
+        data = employee.dict()
+        # Non-admins never see salary figures through this endpoint.
+        if not user_has_role(current_user, "Admin"):
+            data.pop("salary", None)
+            data.pop("base_salary", None)
+        return _ok(data)
 
 
 # ============================================================================
@@ -840,7 +1321,7 @@ class AttendanceMarkRequest(BaseModel):
 
 
 @app.get("/api/hr/attendance")
-async def get_attendance(date: str = "", current_user: dict = Depends(require_admin)):
+async def get_attendance(date: str = "", current_user: dict = Depends(require_hr_read)):
     """Fetch attendance for a given date.
 
     Starts from hr_employees so ALL active employees always appear — even those
@@ -907,7 +1388,7 @@ async def get_attendance(date: str = "", current_user: dict = Depends(require_ad
 
 
 @app.post("/api/hr/attendance/mark")
-async def mark_attendance(body: AttendanceMarkRequest, current_user: dict = Depends(require_admin)):
+async def mark_attendance(body: AttendanceMarkRequest, current_user: dict = Depends(require_manager)):
     """Bulk mark attendance for employees on a given date.
 
     Upserts: if a record already exists for (employee_id, date), updates it;
@@ -968,18 +1449,109 @@ async def mark_attendance(body: AttendanceMarkRequest, current_user: dict = Depe
 async def health():
     return {"status": "ok", "service": "SmartBiz AI API"}
 
+
+@app.get("/api/units")
+async def get_units():
+    """Return the canonical list of units of measure.
+
+    Used by frontend dropdowns across Inventory, Raw Materials, BOM, Sales.
+    No auth required — the unit list is not sensitive data and forms need it
+    on load.
+    """
+    return {
+        "units": VALID_UNITS,
+        "labels": UNIT_LABELS,
+        "groups": UNIT_GROUPS,
+        "default": DEFAULT_UNIT,
+    }
+
 # ============================================================================
 # GET /api/customers  (CRM)
 # ============================================================================
 
 @app.get("/api/customers")
-def get_all_customers(current_user: dict = Depends(get_current_user)):
+def get_all_customers(current_user: dict = Depends(require_sales)):
     """Return all customers ordered by name for the HITL sales dropdown."""
     with get_session() as db_session:
         customers = db_session.exec(
             select(Customer).order_by(Customer.full_name)
         ).all()
-        return [c.dict() for c in customers]
+        result = [c.dict() for c in customers]
+    return _ok(result)
+
+
+@app.post("/api/customers")
+def create_customer(body: dict = Body(...), current_user: dict = Depends(require_sales)):
+    """Create a customer (manually or during a sale)."""
+    if not (body or {}).get("full_name", "").strip():
+        raise HTTPException(status_code=400, detail="Customer name is required.")
+    with get_session() as db_session:
+        customer = Customer(
+            full_name=body["full_name"].strip(),
+            email=body.get("email") or None,
+            phone=body.get("phone") or None,
+            address=body.get("address") or None,
+            company_name=body.get("company_name") or None,
+            notes=body.get("notes") or None,
+        )
+        db_session.add(customer)
+        db_session.commit()
+        db_session.refresh(customer)
+        result = customer.dict()
+    return _ok(result)
+
+
+@app.patch("/api/customers/{customer_id}")
+def update_customer(customer_id: int, body: dict = Body(...), current_user: dict = Depends(require_sales)):
+    """Update a customer's fields."""
+    with get_session() as db_session:
+        customer = db_session.get(Customer, customer_id)
+        if not customer:
+            raise HTTPException(status_code=404, detail="Customer not found.")
+        for field in ("full_name", "email", "phone", "address", "company_name", "notes"):
+            if field in body:
+                setattr(customer, field, body[field])
+        db_session.add(customer)
+        db_session.commit()
+        db_session.refresh(customer)
+        result = customer.dict()
+    return _ok(result)
+
+
+@app.delete("/api/customers/{customer_id}")
+def delete_customer(customer_id: int, current_user: dict = Depends(require_admin)):
+    """Delete a customer. Admin only."""
+    with get_session() as db_session:
+        customer = db_session.get(Customer, customer_id)
+        if not customer:
+            raise HTTPException(status_code=404, detail="Customer not found.")
+        db_session.delete(customer)
+        db_session.commit()
+    return _ok({"deleted": True, "customer_id": customer_id})
+
+
+@app.post("/api/hr/employee")
+def create_employee(body: dict = Body(...), current_user: dict = Depends(require_admin)):
+    """Create an employee record manually. Admin only."""
+    if not (body or {}).get("full_name", "").strip():
+        raise HTTPException(status_code=400, detail="Employee full name is required.")
+    with get_session() as db_session:
+        employee = HREmployee(
+            full_name=body["full_name"].strip(),
+            department=body.get("department") or None,
+            salary=float(body.get("salary") or 0.0),
+            base_salary=float(body.get("base_salary") or body.get("salary") or 0.0),
+            email=body.get("email") or None,
+            phone=body.get("phone") or None,
+            address=body.get("address") or None,
+            employee_code=body.get("employee_code") or None,
+            is_active=True,
+        )
+        db_session.add(employee)
+        db_session.commit()
+        db_session.refresh(employee)
+        result = employee.dict()
+    return _ok(result)
 
 
 # ============================================================================
@@ -987,7 +1559,7 @@ def get_all_customers(current_user: dict = Depends(get_current_user)):
 # ============================================================================
 
 @app.get("/api/invoices/{filename}")
-def download_invoice(filename: str):
+def download_invoice(filename: str, current_user: dict = Depends(require_sales)):
     """Serve a generated PDF invoice. Sanitises filename to block path traversal."""
     safe_name = os.path.basename(filename)  # security: strip any path components
     filepath  = os.path.join(os.path.dirname(os.path.abspath(__file__)), "invoices", safe_name)
@@ -1005,7 +1577,7 @@ def download_invoice(filename: str):
 # ============================================================================
 
 @app.get("/api/reports/top-products")
-def top_products_endpoint(limit: int = 10, current_user: dict = Depends(get_current_user)):
+def top_products_endpoint(limit: int = 10, current_user: dict = Depends(require_finance)):
     """
     Returns top N products by revenue with their percentage of grand total.
     Uses raw SQL via engine.connect() for maximum SQLModel/SQLAlchemy compatibility.
@@ -1064,7 +1636,7 @@ def top_products_endpoint(limit: int = 10, current_user: dict = Depends(get_curr
 # ============================================================================
 
 @app.get("/api/reports/{filename}")
-def download_report(filename: str):
+def download_report(filename: str, current_user: dict = Depends(require_finance)):
     """Serve a generated PDF report. Sanitises filename to block path traversal."""
     safe_name = os.path.basename(filename)  # security: strip any path components
     filepath  = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports", safe_name)
@@ -1090,7 +1662,7 @@ class ReportGenerateRequest(BaseModel):
 
 
 @app.post("/api/reports/generate")
-def generate_report(body: ReportGenerateRequest, current_user: dict = Depends(get_current_user)):
+def generate_report(body: ReportGenerateRequest, current_user: dict = Depends(require_finance)):
     """Accept structured table data and return a PDF download URL."""
     from report_pdf_service import generate_report_pdf
     filename = generate_report_pdf(
@@ -1125,7 +1697,7 @@ class PasswordChangeBody(BaseModel):
 # ============================================================================
 
 @app.get("/api/admin/approved-leaves")
-async def approved_leaves(current_user: dict = Depends(require_admin)):
+async def approved_leaves(current_user: dict = Depends(require_hr_read)):
     """Return employees currently on approved leave (overlapping today)."""
     with get_session() as db_session:
         return _ok(get_approved_leaves(db_session))
@@ -1136,7 +1708,7 @@ async def approved_leaves(current_user: dict = Depends(require_admin)):
 # ============================================================================
 
 @app.put("/api/users/update-profile")
-async def update_profile(body: ProfileUpdateBody, current_user: dict = Depends(get_current_user)):
+async def update_profile(body: ProfileUpdateBody, current_user: dict = Depends(require_any_staff)):
     """Update the authenticated user's display name and email."""
     with get_session() as db_session:
         return _ok(
@@ -1154,7 +1726,7 @@ async def update_profile(body: ProfileUpdateBody, current_user: dict = Depends(g
 # ============================================================================
 
 @app.put("/api/users/change-password")
-async def change_password(body: PasswordChangeBody, current_user: dict = Depends(get_current_user)):
+async def change_password(body: PasswordChangeBody, current_user: dict = Depends(require_any_staff)):
     """Verify the current password then hash and save the new one."""
     with get_session() as db_session:
         return _ok(
@@ -1177,6 +1749,8 @@ class ProductionBatchCreate(BaseModel):
     assigned_to_id: int | None = None
     deadline: str | None = None  # ISO date "YYYY-MM-DD"
     notes: str | None = None
+    # Optional per-batch cost override (saved as a batch-level ProductCostConfig row).
+    cost_override: dict | None = None
 
 
 class BatchStatusUpdate(BaseModel):
@@ -1187,28 +1761,29 @@ class BOMItemCreate(BaseModel):
     finished_product_sku: str
     raw_material_sku: str
     quantity_per_unit: float
+    unit_of_measure: str | None = None
 
 
 @app.get("/api/production/kpis")
-def production_kpis(current_user: dict = Depends(get_current_user)):
+def production_kpis(current_user: dict = Depends(require_manager)):
     """Header KPIs for the Production page."""
     return production_service.get_production_kpis()
 
 
 @app.get("/api/production/batches")
-def production_batches(status: str = "", current_user: dict = Depends(get_current_user)):
+def production_batches(status: str = "", current_user: dict = Depends(require_manager)):
     """List production batches, optionally filtered by status."""
     return production_service.get_all_batches(status_filter=status or None)
 
 
 @app.get("/api/production/batches/{batch_id}")
-def production_batch_detail(batch_id: int, current_user: dict = Depends(get_current_user)):
+def production_batch_detail(batch_id: int, current_user: dict = Depends(require_manager)):
     """Fetch a single production batch by id."""
     return production_service.get_batch_by_id(batch_id)
 
 
 @app.post("/api/production/batches")
-def production_batch_create(body: ProductionBatchCreate, current_user: dict = Depends(get_current_user)):
+def production_batch_create(body: ProductionBatchCreate, current_user: dict = Depends(require_manager)):
     """Create a new production batch. created_by comes from the JWT."""
     deadline = None
     if body.deadline:
@@ -1223,11 +1798,12 @@ def production_batch_create(body: ProductionBatchCreate, current_user: dict = De
         deadline=deadline,
         notes=body.notes,
         created_by_id=int(current_user["sub"]),
+        cost_override=body.cost_override,
     )
 
 
 @app.patch("/api/production/batches/{batch_id}/status")
-def production_batch_status(batch_id: int, body: BatchStatusUpdate, current_user: dict = Depends(require_admin)):
+def production_batch_status(batch_id: int, body: BatchStatusUpdate, current_user: dict = Depends(require_manager)):
     """Advance a batch's status. FINISHED triggers the inventory automation. Admin only."""
     new_status = (body.status or "").strip().upper()
     if new_status not in ("ASSEMBLING", "QC", "FINISHED"):
@@ -1239,7 +1815,7 @@ def production_batch_status(batch_id: int, body: BatchStatusUpdate, current_user
 
 
 @app.get("/api/production/bom")
-def production_bom(product_sku: str = "", current_user: dict = Depends(get_current_user)):
+def production_bom(product_sku: str = "", current_user: dict = Depends(require_manager)):
     """List BOM rules — for one product if product_sku given, else all grouped by product."""
     if product_sku.strip():
         return production_service.get_bom_items(product_sku.strip())
@@ -1253,6 +1829,7 @@ def production_bom_create(body: BOMItemCreate, current_user: dict = Depends(requ
         finished_product_sku=body.finished_product_sku,
         raw_material_sku=body.raw_material_sku,
         quantity_per_unit=body.quantity_per_unit,
+        unit_of_measure=body.unit_of_measure,
     )
 
 
@@ -1260,6 +1837,173 @@ def production_bom_create(body: BOMItemCreate, current_user: dict = Depends(requ
 def production_bom_delete(bom_id: int, current_user: dict = Depends(require_admin)):
     """Delete a BOM rule (blocked if an active batch uses its product). Admin only."""
     return production_service.delete_bom_item(bom_id)
+
+
+# ============================================================================
+# Product costing + profit tracking
+# ============================================================================
+
+def _universal_cfg_dict(cfg: UniversalCostConfig) -> dict:
+    return {
+        "config_id": cfg.config_id,
+        "direct_labor_per_unit": cfg.direct_labor_per_unit,
+        "moh_per_unit": cfg.moh_per_unit,
+        "sga_per_unit": cfg.sga_per_unit,
+        "logistics_per_unit": cfg.logistics_per_unit,
+        "target_margin_pct": cfg.target_margin_pct,
+        "updated_at": cfg.updated_at.isoformat() if cfg.updated_at else None,
+        "updated_by_name": cfg.updated_by_name,
+    }
+
+
+# NOTE: these universal routes MUST be declared BEFORE /cost-config/{product_sku},
+# otherwise "universal" is captured as a product_sku path param.
+@app.get("/api/production/cost-config/universal")
+def get_universal_cost_config(current_user: dict = Depends(require_any_staff)):
+    """Get the global default cost config (single row)."""
+    with get_session() as session:
+        cfg = session.exec(
+            select(UniversalCostConfig).where(UniversalCostConfig.config_id == 1)
+        ).first()
+        if not cfg:
+            return _ok({
+                "config_id": 1, "direct_labor_per_unit": 0.0, "moh_per_unit": 0.0,
+                "sga_per_unit": 0.0, "logistics_per_unit": 0.0, "target_margin_pct": 30.0,
+                "updated_at": None, "updated_by_name": None,
+            })
+        return _ok(_universal_cfg_dict(cfg))
+
+
+@app.put("/api/production/cost-config/universal")
+def update_universal_cost_config(body: dict = Body(...), current_user: dict = Depends(require_admin)):
+    """Update the global default cost config. Admin only."""
+    with get_session() as session:
+        cfg = session.exec(
+            select(UniversalCostConfig).where(UniversalCostConfig.config_id == 1)
+        ).first()
+        if not cfg:
+            cfg = UniversalCostConfig(config_id=1)
+        for field in ("direct_labor_per_unit", "moh_per_unit", "sga_per_unit",
+                      "logistics_per_unit", "target_margin_pct"):
+            if field in body and body[field] is not None:
+                try:
+                    setattr(cfg, field, float(body[field]))
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=422, detail=f"{field} must be a number")
+        cfg.updated_at = local_now()
+        cfg.updated_by_name = current_user.get("name")
+        session.add(cfg)
+        session.commit()
+        session.refresh(cfg)
+        return _ok(_universal_cfg_dict(cfg))
+
+
+@app.get("/api/production/cost-config/{product_sku}")
+def get_cost_config(product_sku: str, current_user: dict = Depends(require_manager)):
+    """Fetch the cost config for a product (creating a default one if none exists)."""
+    with get_session() as session:
+        # Product-name fallback: the finished-goods inventory name, else the SKU.
+        inv = session.exec(
+            select(InventoryItem).where(InventoryItem.sku == product_sku)
+        ).first()
+        name = inv.item_name if inv else product_sku
+        config = cost_service.get_or_create_cost_config(product_sku, name, session)
+        session.commit()
+        session.refresh(config)
+        return config.dict()
+
+
+@app.post("/api/production/cost-config")
+@app.put("/api/production/cost-config/{product_sku}")
+def upsert_cost_config(body: dict = Body(...), product_sku: str | None = None,
+                       current_user: dict = Depends(require_admin)):
+    """Create or update a product's cost config. Admin only.
+
+    Body: product_sku, product_name, direct_labor_per_unit, moh_per_unit,
+    sga_per_unit, logistics_per_unit, target_margin_pct, fixed_selling_price.
+    """
+    data = dict(body or {})
+    if product_sku and not data.get("product_sku"):
+        data["product_sku"] = product_sku  # PUT path — SKU from the URL
+    try:
+        with get_session() as session:
+            config = cost_service.upsert_cost_config(data, session)
+            session.commit()
+            session.refresh(config)
+            return config.dict()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.get("/api/production/batch/{batch_id}/cost")
+def get_batch_cost(batch_id: int, current_user: dict = Depends(require_manager)):
+    """Return the immutable cost breakdown recorded when a batch was FINISHED."""
+    with get_session() as session:
+        row = session.exec(
+            select(BatchCostBreakdown)
+            .where(BatchCostBreakdown.batch_id == batch_id)
+            .order_by(BatchCostBreakdown.created_at.desc())  # type: ignore[union-attr]
+        ).first()
+        if not row:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No cost breakdown found for batch #{batch_id}. "
+                       "It is created when the batch is marked FINISHED.",
+            )
+        return row.dict()
+
+
+@app.get("/api/finance/profit-report")
+def get_profit_report(date_from: str | None = None, date_to: str | None = None,
+                      current_user: dict = Depends(require_finance)):
+    """Sales with cost + profit over an optional date range (ISO YYYY-MM-DD)."""
+    with get_session() as session:
+        stmt = select(SaleRecord)
+        if date_from:
+            try:
+                stmt = stmt.where(SaleRecord.sale_date >= datetime.fromisoformat(date_from))
+            except ValueError:
+                raise HTTPException(status_code=422, detail="date_from must be ISO YYYY-MM-DD")
+        if date_to:
+            try:
+                # inclusive end-of-day
+                end = datetime.fromisoformat(date_to)
+                end = end.replace(hour=23, minute=59, second=59)
+                stmt = stmt.where(SaleRecord.sale_date <= end)
+            except ValueError:
+                raise HTTPException(status_code=422, detail="date_to must be ISO YYYY-MM-DD")
+        stmt = stmt.order_by(SaleRecord.sale_date.desc())  # type: ignore[union-attr]
+        sales = session.exec(stmt).all()
+
+        rows = []
+        total_revenue = total_cost = total_profit = 0.0
+        for s in sales:
+            revenue = float(s.grand_total if s.grand_total is not None else (s.sale_price or 0.0))
+            cost = float(s.cost_price or 0.0) * int(s.quantity_sold or 0)
+            profit = float(s.profit_amount) if s.profit_amount is not None else round(revenue - cost, 2)
+            total_revenue += revenue
+            total_cost += cost
+            total_profit += profit
+            rows.append({
+                "sale_id": s.sale_id,
+                "item_name": s.item_name,
+                "customer_name": s.customer_name,
+                "quantity_sold": s.quantity_sold,
+                "unit_of_measure": getattr(s, "unit_of_measure", "pcs"),
+                "revenue": round(revenue, 2),
+                "cost_price": round(float(s.cost_price or 0.0), 2),
+                "profit_amount": round(profit, 2),
+                "sale_date": s.sale_date.isoformat() if s.sale_date else None,
+            })
+        return {
+            "rows": rows,
+            "totals": {
+                "revenue": round(total_revenue, 2),
+                "cost": round(total_cost, 2),
+                "profit": round(total_profit, 2),
+                "count": len(rows),
+            },
+        }
 
 
 # ============================================================================
@@ -1273,6 +2017,10 @@ class VendorCreate(BaseModel):
     lead_time_days: int = 7
     address: str | None = None
     notes: str | None = None
+    contact_person: str | None = None
+    category: str | None = None
+    email_enabled: bool = False
+    is_default: bool = False
 
 
 class PurchaseOrderCreate(BaseModel):
@@ -1291,24 +2039,24 @@ class POStatusUpdate(BaseModel):
 
 
 @app.get("/api/scm/kpis")
-def scm_kpis(current_user: dict = Depends(get_current_user)):
+def scm_kpis(current_user: dict = Depends(require_manager)):
     """Header KPIs for the Supply Chain page."""
     return _ok(scm_service.get_scm_kpis())
 
 
 @app.get("/api/scm/vendors")
-def scm_vendors(active_only: bool = False, current_user: dict = Depends(get_current_user)):
+def scm_vendors(active_only: bool = False, current_user: dict = Depends(require_manager)):
     """List vendors, optionally only active ones."""
     return _ok(scm_service.get_all_vendors(active_only=active_only))
 
 
 @app.get("/api/scm/vendors/{vendor_id}")
-def scm_vendor_detail(vendor_id: int, current_user: dict = Depends(get_current_user)):
+def scm_vendor_detail(vendor_id: int, current_user: dict = Depends(require_manager)):
     return _ok(scm_service.get_vendor_by_id(vendor_id))
 
 
 @app.post("/api/scm/vendors")
-def scm_vendor_create(body: VendorCreate, current_user: dict = Depends(get_current_user)):
+def scm_vendor_create(body: VendorCreate, current_user: dict = Depends(require_admin)):
     """Create a vendor. name required; lead_time_days must be >= 1."""
     return _ok(scm_service.create_vendor(
         name=body.name,
@@ -1317,22 +2065,69 @@ def scm_vendor_create(body: VendorCreate, current_user: dict = Depends(get_curre
         lead_time_days=body.lead_time_days,
         address=body.address,
         notes=body.notes,
+        contact_person=body.contact_person,
+        category=body.category,
+        email_enabled=body.email_enabled,
+        is_default=body.is_default,
     ))
 
 
+@app.patch("/api/scm/vendors/{vendor_id}")
+def scm_vendor_update(vendor_id: int, body: dict = Body(...), current_user: dict = Depends(require_admin)):
+    """Patch a vendor's fields (e.g. email settings). Admin only."""
+    return _ok(scm_service.update_vendor(vendor_id, body or {}))
+
+
+@app.delete("/api/scm/vendors/{vendor_id}")
+def scm_vendor_delete(vendor_id: int, current_user: dict = Depends(require_admin)):
+    """Soft-delete (deactivate) a vendor. Admin only."""
+    return _ok(scm_service.delete_vendor(vendor_id))
+
+
+@app.post("/api/scm/vendors/{vendor_id}/email-test")
+def test_vendor_email(vendor_id: int, current_user: dict = Depends(require_admin)):
+    """Send a sample email to the vendor to verify the Brevo integration. Admin only."""
+    with get_session() as session:
+        vendor = session.get(Vendor, vendor_id)
+        if not vendor:
+            raise HTTPException(status_code=404, detail=f"Vendor #{vendor_id} not found.")
+        if not vendor.contact_email:
+            raise HTTPException(
+                status_code=422,
+                detail="This vendor has no email address. Add one first.",
+            )
+        result = email_service.send_test_email(vendor.contact_email, vendor.name)
+        return _ok({
+            "vendor_name": vendor.name,
+            "email": vendor.contact_email,
+            "email_result": result,
+            "brevo_configured": email_service.is_configured(),
+        })
+
+
+@app.get("/api/scm/email-status")
+def email_status(current_user: dict = Depends(require_any_staff)):
+    """Report whether Brevo email is configured (frontend gates features on this)."""
+    return _ok({
+        "configured": email_service.is_configured(),
+        "setup_url": "https://app.brevo.com/settings/keys/api",
+        "env_vars_needed": ["BREVO_API_KEY", "BREVO_SENDER_EMAIL"],
+    })
+
+
 @app.get("/api/scm/purchase-orders")
-def scm_purchase_orders(status: str = "", current_user: dict = Depends(get_current_user)):
+def scm_purchase_orders(status: str = "", current_user: dict = Depends(require_finance)):
     """List purchase orders, optionally filtered by status."""
     return _ok(scm_service.get_all_purchase_orders(status_filter=status or None))
 
 
 @app.get("/api/scm/purchase-orders/{po_id}")
-def scm_po_detail(po_id: int, current_user: dict = Depends(get_current_user)):
+def scm_po_detail(po_id: int, current_user: dict = Depends(require_finance)):
     return _ok(scm_service.get_purchase_order_by_id(po_id))
 
 
 @app.post("/api/scm/purchase-orders")
-def scm_po_create(body: PurchaseOrderCreate, current_user: dict = Depends(get_current_user)):
+def scm_po_create(body: PurchaseOrderCreate, current_user: dict = Depends(require_manager)):
     """Create a purchase order (DRAFT). created_by comes from the JWT."""
     expected = None
     if body.expected_date:
@@ -1355,7 +2150,7 @@ def scm_po_create(body: PurchaseOrderCreate, current_user: dict = Depends(get_cu
 
 
 @app.patch("/api/scm/purchase-orders/{po_id}/status")
-def scm_po_status(po_id: int, body: POStatusUpdate, current_user: dict = Depends(require_admin)):
+def scm_po_status(po_id: int, body: POStatusUpdate, current_user: dict = Depends(require_manager)):
     """Advance a PO's status. RECEIVED triggers the restock + finance automation. Admin only."""
     new_status = (body.status or "").strip().upper()
     if new_status not in ("SENT", "RECEIVED", "CANCELLED"):
@@ -1367,7 +2162,7 @@ def scm_po_status(po_id: int, body: POStatusUpdate, current_user: dict = Depends
 
 
 @app.get("/api/scm/forecast")
-def scm_forecast(current_user: dict = Depends(get_current_user)):
+def scm_forecast(current_user: dict = Depends(require_manager)):
     """Reorder forecast — items at/below reorder level with a suggested order qty."""
     return _ok(scm_service.get_reorder_forecast())
 

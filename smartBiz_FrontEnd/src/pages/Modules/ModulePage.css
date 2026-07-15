@@ -138,3 +138,45 @@
   padding: var(--space-2xl);
   color: var(--text-muted);
 }
+
+/* ── Customer CRUD (config.crud modules) ─────────────────────────────────── */
+.module-add-btn { margin-left: 12px; }
+
+.module-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 8px 14px; border-radius: 8px; font-size: 0.85rem; font-weight: 600;
+  cursor: pointer; border: 1px solid transparent; transition: filter .15s, background .15s;
+  white-space: nowrap;
+}
+.module-btn:disabled { opacity: .6; cursor: not-allowed; }
+.module-btn-primary { background: #534AB7; color: #fff; }
+.module-btn-primary:hover:not(:disabled) { filter: brightness(1.1); }
+.module-btn-ghost {
+  background: transparent; color: var(--text-secondary, #b9b8cf);
+  border-color: rgba(255,255,255,0.18);
+}
+.module-btn-ghost:hover:not(:disabled) { background: rgba(255,255,255,0.06); }
+
+.module-row-actions { display: inline-flex; gap: 6px; justify-content: center; }
+.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; border-radius: 7px; cursor: pointer;
+  background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12);
+  color: var(--text-secondary, #b9b8cf); font-size: 1rem; transition: background .15s, color .15s;
+}
+.icon-btn:hover { background: rgba(83,74,183,0.2); color: #fff; }
+.icon-btn-danger:hover { background: rgba(248,113,113,0.2); color: #f87171; }
+
+.module-form { display: flex; flex-direction: column; gap: 14px; }
+.module-field { display: flex; flex-direction: column; gap: 6px; flex: 1; }
+.module-field > span { font-size: 0.8rem; font-weight: 600; color: var(--text-secondary, #b9b8cf); }
+.module-field input,
+.module-field textarea {
+  width: 100%; padding: 9px 12px; border-radius: 8px; font-size: 0.9rem;
+  background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.14);
+  color: var(--text-primary, #e8e8f0); resize: vertical;
+}
+.module-field input:focus,
+.module-field textarea:focus { outline: none; border-color: #534AB7; }
+.module-field-row { display: flex; gap: 14px; }
+@media (max-width: 560px) { .module-field-row { flex-direction: column; } }

@@ -36,6 +36,7 @@ from database_agent import (
     Customer,
     AuditAction,
 )
+from unit_constants import normalize_unit, DEFAULT_UNIT, is_valid_unit
 import audit_service
 
 # target_table → audit module name (for the audit_log.module column).
@@ -423,6 +424,9 @@ def execute_sale_cascade(data: dict, session: Session) -> dict:
     # Step 2 -- Resolve item_id + unit_cost from the first deducted batch (FK anchor)
     first_batch_id: Optional[int] = None
     unit_cost: float = 0.0
+    # Unit of measure is inherited from the inventory row being sold (QUALITY #6:
+    # never overridden by the sale payload). Falls back to the default.
+    unit_of_measure: str = DEFAULT_UNIT
     if fifo_result["fifo_deductions"]:
         first_item_id = fifo_result["fifo_deductions"][0]["item_id"]
         anchor = session.exec(
@@ -431,6 +435,7 @@ def execute_sale_cascade(data: dict, session: Session) -> dict:
         if anchor:
             first_batch_id = anchor.item_id
             unit_cost = anchor.unit_cost or 0.0
+            unit_of_measure = getattr(anchor, "unit_of_measure", DEFAULT_UNIT) or DEFAULT_UNIT
 
     total_amount = quantity_sold * unit_cost
 
@@ -455,12 +460,22 @@ def execute_sale_cascade(data: dict, session: Session) -> dict:
             resolved_customer_id = new_cust.id
 
     # Step 4 -- Insert sale record
+    # Profit capture: cost snapshot from the inventory item sold (anchor), so the
+    # sale row records margin even after the item's cost later changes.
+    # COGS snapshot: computed cost_of_goods_sold if set, else the acquisition unit_cost.
+    cost_price = (
+        float(getattr(anchor, "cost_of_goods_sold", None) or getattr(anchor, "unit_cost", None) or 0.0)
+        if fifo_result["fifo_deductions"] else 0.0
+    )
     sale = SaleRecord(
         item_id=first_batch_id,
         customer_name=raw_customer_name or "Walk-in",
         customer_id=resolved_customer_id,
         quantity_sold=quantity_sold,
+        unit_of_measure=unit_of_measure,
         sale_price=total_amount,
+        cost_price=cost_price,
+        profit_amount=round(total_amount - (cost_price * quantity_sold), 2),
         sale_date=local_now(),
     )
     session.add(sale)
@@ -479,10 +494,11 @@ def execute_sale_cascade(data: dict, session: Session) -> dict:
         action       = AuditAction.SALE_RECORDED,
         module       = "sales",
         target_table = "sale_records",
-        description  = f"Sale: {item_name} x {quantity_sold} @ {unit_cost:.2f} = {total_amount:.2f} to '{raw_customer_name or 'Walk-in'}'",
+        description  = f"Sale: {item_name} x {quantity_sold} {unit_of_measure} @ {unit_cost:.2f} = {total_amount:.2f} to '{raw_customer_name or 'Walk-in'}'",
         after_state  = {
             "item_name": item_name,
             "quantity_sold": quantity_sold,
+            "unit_of_measure": unit_of_measure,
             "unit_cost": unit_cost,
             "total_amount": total_amount,
             "customer": raw_customer_name or "Walk-in",
@@ -546,6 +562,10 @@ def execute_inventory_upsert(data: dict, session: Session,
             existing.unit_cost = float(data["unit_cost"])
         if data.get("reorder_level") is not None:
             existing.reorder_level = int(data["reorder_level"])
+        if data.get("unit_of_measure"):
+            _u = normalize_unit(str(data["unit_of_measure"]))
+            if is_valid_unit(_u):
+                existing.unit_of_measure = _u
         # Phase 1 fields: update batch/expiry if provided
         if data.get("batch_number") is not None:
             existing.batch_number = data["batch_number"]
@@ -578,6 +598,11 @@ def execute_inventory_upsert(data: dict, session: Session,
 
         expiry_date = _parse_expiry_date(raw_expiry)
 
+        # Unit of measure — normalise + validate, fall back to the default.
+        unit = normalize_unit(str(data.get("unit_of_measure") or DEFAULT_UNIT))
+        if not is_valid_unit(unit):
+            unit = DEFAULT_UNIT
+
         # Explicit constructor — never **data unpacking so these fields can't
         # be silently dropped by a missing key.
         fields: dict[str, Any] = dict(
@@ -586,6 +611,7 @@ def execute_inventory_upsert(data: dict, session: Session,
             quantity      = new_qty,
             unit_cost     = float(data.get("unit_cost") or 0),
             reorder_level = int(reorder_level) if reorder_level is not None else 10,
+            unit_of_measure = unit,
             batch_number  = batch_number,
             expiry_date   = expiry_date,
         )
@@ -604,7 +630,7 @@ def execute_inventory_upsert(data: dict, session: Session,
             action       = AuditAction.INVENTORY_ADD,
             module       = "inventory",
             target_table = target_table,
-            description  = f"Inventory added: '{item_name}' qty={fields['quantity']} cost={fields['unit_cost']}",
+            description  = f"Inventory added: '{item_name}' qty={fields['quantity']} {fields['unit_of_measure']} cost={fields['unit_cost']}",
             before_state = None,
             after_state  = {
                 "item_name": item_name, "quantity": fields["quantity"],
@@ -848,15 +874,20 @@ def execute_batch_inventory(payload: dict, target_table: str = "inventory_items"
                         session.rollback()
                         return {"ok": False, "message": fifo_result["error"]}
 
-                    # Determine unit_cost from the first deducted batch
+                    # Determine unit_cost + unit_of_measure + cost snapshot from the first batch
                     unit_cost: float = float(item.get("unit_cost") or 0.0)
-                    if unit_cost == 0.0 and fifo_result["fifo_deductions"]:
+                    unit_of_measure: str = DEFAULT_UNIT
+                    cost_price: float = 0.0
+                    if fifo_result["fifo_deductions"]:
                         first_id = fifo_result["fifo_deductions"][0]["item_id"]
                         anchor = session.exec(
                             select(InventoryItem).where(InventoryItem.item_id == first_id)
                         ).first()
                         if anchor:
-                            unit_cost = float(anchor.unit_cost or 0.0)
+                            if unit_cost == 0.0:
+                                unit_cost = float(anchor.unit_cost or 0.0)
+                            unit_of_measure = getattr(anchor, "unit_of_measure", DEFAULT_UNIT) or DEFAULT_UNIT
+                            cost_price = float(getattr(anchor, "cost_of_goods_sold", None) or getattr(anchor, "unit_cost", None) or 0.0)
 
                     sale_price = round(unit_cost * qty_to_deduct, 2)
 
@@ -865,7 +896,10 @@ def execute_batch_inventory(payload: dict, target_table: str = "inventory_items"
                         item_id       = fifo_result["fifo_deductions"][0]["item_id"],
                         customer_name = item.get("customer_name") or "Walk-in",
                         quantity_sold = qty_to_deduct,
+                        unit_of_measure = unit_of_measure,
                         sale_price    = sale_price,
+                        cost_price    = cost_price,
+                        profit_amount = round(sale_price - (cost_price * qty_to_deduct), 2),
                         sale_date     = local_now(),
                     )
                     session.add(sale)
@@ -1004,12 +1038,20 @@ def execute_single_action(action_dict: dict) -> dict:
                     if not fifo_result["success"]:
                         return {"ok": False, "message": fifo_result["error"]}
 
+                    # COGS snapshot: computed cost_of_goods_sold if set, else acquisition unit_cost.
+                    _cogs_snapshot = float(
+                        getattr(canonical_item, "cost_of_goods_sold", None)
+                        or getattr(canonical_item, "unit_cost", None)
+                        or 0.0
+                    )
+
                     # Insert sale record with resolved item_id
                     new_sale = SaleRecord(
                         item_id          = target_item_id,
                         item_name        = canonical_name,
                         customer_name    = customer_name,
                         quantity_sold    = quantity_sold,
+                        unit_of_measure  = getattr(canonical_item, "unit_of_measure", DEFAULT_UNIT) or DEFAULT_UNIT,
                         unit_price       = unit_price,
                         sale_price       = grand_total,  # populate legacy column too
                         customer_id      = int(customer_id) if customer_id else None,
@@ -1018,6 +1060,8 @@ def execute_single_action(action_dict: dict) -> dict:
                         tax_rate         = tax_rate,
                         tax_amount       = tax_amount,
                         grand_total      = grand_total,
+                        cost_price       = _cogs_snapshot,
+                        profit_amount    = round(grand_total - (_cogs_snapshot * quantity_sold), 2),
                     )
                     session.add(new_sale)
                     session.flush()  # assigns new_sale.sale_id without committing yet
@@ -1502,10 +1546,22 @@ def lookup_unit_costs(line_items: list[dict]) -> list[dict]:
     return line_items
 
 
-def preview_sale(item_name: str, quantity_sold: int) -> dict:
-    """Lookup inventory and return preview data for the HITL form.
+def preview_sale(
+    item_name: str,
+    quantity_sold: int,
+    unit_price: float = 0.0,
+    discount_pct: float = 0.0,
+    tax_rate: float = 0.0,
+) -> dict:
+    """Lookup inventory and return an enriched sale preview for the HITL form.
 
-    Returns {"ok": bool, "message": str, "preview": dict | None}.
+    Now includes cost vs selling price and profit:
+      • cost_price = COGS per unit — inv.cost_of_goods_sold if set, else inv.unit_cost
+      • unit_price = what the customer pays (user-stated), falling back to cost_price
+      • profit     = revenue - cost (per unit and total)
+
+    Returns {"ok": bool, "message": str, "preview": dict | None, "warning": str | None}.
+    Back-compat: keeps the old keys ``unit_cost`` and ``total_amount``.
     """
     if not item_name or quantity_sold <= 0:
         return {"ok": False, "message": "item_name and positive quantity required.", "preview": None}
@@ -1535,21 +1591,65 @@ def preview_sale(item_name: str, quantity_sold: int) -> dict:
                     "message": f"Insufficient stock: {inv.quantity} available, {quantity_sold} requested.",
                     "preview": None,
                 }
-            unit_cost = inv.unit_cost or 0.0
-            total = quantity_sold * unit_cost
-            return {
-                "ok": True,
-                "message": "Preview ready.",
-                "preview": {
-                    "item_name": item_name,
-                    "item_id": inv.item_id,
-                    "quantity_sold": quantity_sold,
-                    "unit_cost": unit_cost,
-                    "total_amount": total,
-                    "current_stock": inv.quantity,
-                    "stock_after_sale": inv.quantity - quantity_sold,
-                },
+
+            # COGS = computed cost of goods (from batch costing) if present, else the
+            # acquisition unit_cost. This makes purchased items (no batch) show a real cost.
+            cost_price = float(inv.cost_of_goods_sold or inv.unit_cost or 0.0)
+            # Selling price: user-stated if > 0, else fall back to cost (break-even preview).
+            sell_price = float(unit_price) if unit_price and unit_price > 0 else cost_price
+
+            subtotal        = round(quantity_sold * sell_price, 2)
+            discount_amount = round(subtotal * (discount_pct / 100), 2)
+            taxable_amount  = round(subtotal - discount_amount, 2)
+            tax_amount      = round(taxable_amount * (tax_rate / 100), 2)
+            grand_total     = round(taxable_amount + tax_amount, 2)
+
+            total_cost      = round(cost_price * quantity_sold, 2)
+            profit_amount   = round(grand_total - total_cost, 2)
+            profit_margin   = round((profit_amount / grand_total) * 100, 1) if grand_total > 0 else 0.0
+            profit_per_unit = round(sell_price - cost_price, 2)
+
+            preview = {
+                "item_name":        inv.item_name,
+                "item_id":          inv.item_id,
+                "current_stock":    inv.quantity,
+                "stock_after_sale": inv.quantity - quantity_sold,
+                "quantity_sold":    quantity_sold,
+
+                # Pricing
+                "cost_price":       cost_price,       # what YOU paid (COGS)
+                "unit_price":       sell_price,       # what CUSTOMER pays
+                "profit_per_unit":  profit_per_unit,
+
+                # Totals
+                "subtotal":         subtotal,
+                "discount_pct":     discount_pct,
+                "discount_amount":  discount_amount,
+                "taxable_amount":   taxable_amount,
+                "tax_rate":         tax_rate,
+                "tax_amount":       tax_amount,
+                "grand_total":      grand_total,
+
+                # Profit summary
+                "total_cost":       total_cost,
+                "profit_amount":    profit_amount,
+                "profit_margin":    profit_margin,
+                "is_profitable":    profit_amount >= 0,
+                "selling_below_cost": sell_price < cost_price,
+
+                # Back-compat aliases (old callers/form expect these)
+                "unit_cost":        cost_price,
+                "total_amount":     grand_total,
             }
+
+            warning = None
+            if sell_price < cost_price:
+                loss = round((cost_price - sell_price) * quantity_sold, 2)
+                warning = (
+                    f"⚠️ Selling below cost price! You will lose Rs. {loss:.2f} on this sale."
+                )
+
+            return {"ok": True, "message": "Preview ready.", "preview": preview, "warning": warning}
     except Exception as exc:
         return {"ok": False, "message": f"Lookup error: {exc}", "preview": None}
 
@@ -1615,6 +1715,7 @@ def execute_advanced_query(payload: dict, db_session) -> dict:
     _VALID = {
         "inventory_items", "sale_records", "finance_entries",
         "hr_employees", "attendance_logs", "leave_requests", "customers", "users",
+        "vendors", "purchase_orders",  # SCM tables — enable filtered SELECT (status/is_active/whatsapp_enabled)
     }
     norm_table = raw_table.strip().lower().replace(" ", "_").replace("-", "_")
     target_table = norm_table if norm_table in _VALID else _aliases.get(norm_table, norm_table)
