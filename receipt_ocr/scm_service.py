@@ -65,12 +65,16 @@ def _vendor_to_dict(v: Vendor) -> dict:
     return {
         "vendor_id": v.vendor_id,
         "name": v.name,
+        "contact_person": v.contact_person,
         "contact_email": v.contact_email,
         "contact_phone": v.contact_phone,
         "lead_time_days": v.lead_time_days,
         "address": v.address,
+        "category": v.category,
         "notes": v.notes,
         "is_active": v.is_active,
+        "is_default": v.is_default,
+        "email_enabled": v.email_enabled,
         "created_at": _iso(v.created_at),
     }
 
@@ -86,12 +90,19 @@ def _po_to_dict(p: PurchaseOrder) -> dict:
         "quantity": p.quantity,
         "unit_cost": p.unit_cost,
         "total_cost": p.total_cost,
+        "unit_of_measure": p.unit_of_measure,
         "status": p.status,
         "is_auto_generated": p.is_auto_generated,
         "expected_date": _iso(p.expected_date),
         "notes": p.notes,
+        "received_quantity": p.received_quantity,
+        "created_by_name": p.created_by_name,
         "created_at": _iso(p.created_at),
         "received_at": _iso(p.received_at),
+        # Brevo email delivery tracking (set when a PO is advanced to SENT)
+        "email_sent": p.email_sent,
+        "email_sent_at": _iso(p.email_sent_at),
+        "email_error": p.email_error,
     }
 
 
@@ -124,8 +135,13 @@ def create_vendor(
     lead_time_days: int = 7,
     address: Optional[str] = None,
     notes: Optional[str] = None,
+    contact_person: Optional[str] = None,
+    category: Optional[str] = None,
+    email_enabled: bool = False,
+    is_default: bool = False,
 ) -> dict:
-    """Create a vendor. name is required; lead_time_days must be >= 1."""
+    """Create a vendor. name is required; lead_time_days must be >= 1. Email alerts are
+    force-disabled unless a contact_email is provided."""
     if not name or not name.strip():
         raise HTTPException(status_code=422, detail="Vendor name is required.")
     if lead_time_days is None or int(lead_time_days) < 1:
@@ -134,11 +150,15 @@ def create_vendor(
     with get_session() as session:
         vendor = Vendor(
             name=name.strip(),
+            contact_person=(contact_person or None),
             contact_email=(contact_email or None),
             contact_phone=(contact_phone or None),
+            category=(category or None),
             lead_time_days=int(lead_time_days),
             address=(address or None),
             notes=(notes or None),
+            email_enabled=bool(email_enabled) and bool(contact_email),
+            is_default=bool(is_default),
             created_at=local_now(),
         )
         session.add(vendor)
@@ -156,6 +176,57 @@ def create_vendor(
             },
         )  # already committed → fire-and-forget
         return _vendor_to_dict(vendor)
+
+
+_VENDOR_EDITABLE = (
+    "name", "contact_person", "contact_email", "contact_phone",
+    "address", "category", "lead_time_days", "email_enabled",
+    "is_active", "is_default", "notes",
+)
+
+
+def update_vendor(vendor_id: int, data: dict) -> dict:
+    """Patch an existing vendor. Only whitelisted fields are updated. Email alerts are
+    force-disabled if the vendor has no contact_email."""
+    with get_session() as session:
+        vendor = session.get(Vendor, vendor_id)
+        if not vendor:
+            raise HTTPException(status_code=404, detail=f"Vendor #{vendor_id} not found.")
+        for field in _VENDOR_EDITABLE:
+            if field in data:
+                setattr(vendor, field, data[field])
+        if not vendor.contact_email:
+            vendor.email_enabled = False
+        session.add(vendor)
+        session.commit()
+        session.refresh(vendor)
+        logger.info("Vendor #%s updated: %s", vendor.vendor_id, vendor.name)
+        audit_service.write_audit(
+            action="VENDOR_UPDATED", module="scm", target_table="vendors",
+            target_id=vendor.vendor_id,
+            description=f"Vendor updated: '{vendor.name}' email_enabled={vendor.email_enabled}",
+            after_state=_vendor_to_dict(vendor),
+        )  # already committed → fire-and-forget
+        return _vendor_to_dict(vendor)
+
+
+def delete_vendor(vendor_id: int) -> dict:
+    """Soft-delete a vendor (is_active=False) so historical POs keep their vendor name."""
+    with get_session() as session:
+        vendor = session.get(Vendor, vendor_id)
+        if not vendor:
+            raise HTTPException(status_code=404, detail=f"Vendor #{vendor_id} not found.")
+        vendor.is_active = False
+        session.add(vendor)
+        session.commit()
+        logger.info("Vendor #%s soft-deleted: %s", vendor_id, vendor.name)
+        audit_service.write_audit(
+            action="VENDOR_DELETED", module="scm", target_table="vendors",
+            target_id=vendor_id,
+            description=f"Vendor deactivated: '{vendor.name}'",
+            after_state={"vendor_id": vendor_id, "is_active": False},
+        )  # already committed → fire-and-forget
+    return {"deleted": True, "vendor_id": vendor_id}
 
 
 # ---------------------------------------------------------------------------
@@ -293,7 +364,35 @@ def update_po_status(po_id: int, new_status: str) -> dict:
                 before_state={"po_id": po_id, "status": before_status},
                 after_state={"po_id": po_id, "status": new_status},
             )  # already committed → fire-and-forget
-            return {"success": True, "po_id": po_id, "new_status": new_status}
+
+            result = {"success": True, "po_id": po_id, "new_status": new_status}
+            # On SENT, email the vendor the PO (Brevo, best-effort — never rolls the PO
+            # back; status is already committed above). Skipped silently unless the vendor
+            # has email_enabled + a contact_email and Brevo is configured. The delivery
+            # result is persisted on the PO (email_* columns) in a second commit.
+            if new_status == "SENT":
+                from email_service import send_po_email
+                vendor = session.get(Vendor, po.vendor_id)
+                email_res = {"success": False, "error": "Vendor not found or email disabled"}
+                if vendor and vendor.email_enabled and vendor.contact_email:
+                    email_res = send_po_email(
+                        vendor_email=vendor.contact_email,
+                        vendor_name=vendor.name,
+                        item_name=po.item_name,
+                        item_sku=po.sku or "",
+                        quantity_ordered=po.quantity,
+                        unit=po.unit_of_measure or "pcs",
+                        expected_delivery=po.expected_date,
+                        notes=po.notes,
+                        po_id=po.po_id,
+                    )
+                    po.email_sent = bool(email_res.get("success"))
+                    po.email_sent_at = local_now() if email_res.get("success") else None
+                    po.email_error = None if email_res.get("success") else email_res.get("error")
+                    session.add(po)
+                    session.commit()
+                result["email"] = email_res
+            return result
 
         # ── RECEIVED transition: atomic restock + finance, rollback on failure ──
         before_status = po.status               # capture BEFORE mutating

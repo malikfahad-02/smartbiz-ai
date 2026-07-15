@@ -16,6 +16,8 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List
 
+from unit_constants import is_valid_unit, normalize_unit, DEFAULT_UNIT
+
 logger = logging.getLogger(__name__)
 
 # Placeholder substrings that indicate Qwen hallucinated a template value
@@ -72,6 +74,24 @@ def _validate_business_rules(target_table: str, action: str, data: dict) -> str 
     """
     if action.upper() == "DELETE":
         return None  # DELETEs don't carry data to validate
+
+    # ── Unit of measure validation ────────────────────────────────────────────
+    # Table-agnostic: normalise aliases to canonical form in-place (the same dict
+    # flows on to the DB write), reject unknown units, default empty → "pcs".
+    if "unit_of_measure" in data:
+        raw_unit = (data.get("unit_of_measure") or "").strip()
+        if raw_unit:
+            normalized = normalize_unit(raw_unit)
+            if is_valid_unit(normalized):
+                data["unit_of_measure"] = normalized  # normalise in-place
+            else:
+                return (
+                    f"'{raw_unit}' is not a recognized unit. "
+                    f"Please use one of: pcs, kg, g, ton, m, m², L, mL, "
+                    f"gal, ft, inch, box, pack, dozen, pair, roll, sheet, bag, bundle."
+                )
+        else:
+            data["unit_of_measure"] = DEFAULT_UNIT
 
     def _num(value: Any) -> float | None:
         try:

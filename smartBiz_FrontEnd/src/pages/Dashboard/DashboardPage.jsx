@@ -7,6 +7,8 @@ import Button from '@/components/UI/Button';
 import KPICard from './KPICard';
 import ActivityFeed from './ActivityFeed';
 import TopProductsChart from './TopProductsChart';
+import OnboardingModal from '@/components/OnboardingModal';
+import useAuthStore from '@/stores/authStore';
 import { getDashboardStats } from '@/services/api';
 import './DashboardPage.css';
 
@@ -34,8 +36,10 @@ function formatRp(num) {
 
 export default function DashboardPage() {
   const navigate = useNavigate();
+  const user = useAuthStore((s) => s.user);
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [showOnboarding, setShowOnboarding] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -47,6 +51,31 @@ export default function DashboardPage() {
     load();
     return () => { cancelled = true; };
   }, []);
+
+  // First-login onboarding: show once per user_id (tracked in localStorage).
+  // 800ms delay so the dashboard paints first.
+  const userId = user?.id ?? user?.user_id;
+  useEffect(() => {
+    if (!userId) return;
+    const key = `smartbiz_onboarding_done_${userId}`;
+    if (!localStorage.getItem(key)) {
+      const timer = setTimeout(() => setShowOnboarding(true), 800);
+      return () => clearTimeout(timer);
+    }
+  }, [userId]);
+
+  // "Take the tour again" (from Settings) clears the key and dispatches this
+  // event; show the modal immediately when already on the dashboard.
+  useEffect(() => {
+    const onStartTour = () => setShowOnboarding(true);
+    window.addEventListener('smartbiz:start-tour', onStartTour);
+    return () => window.removeEventListener('smartbiz:start-tour', onStartTour);
+  }, []);
+
+  const handleOnboardingClose = () => {
+    setShowOnboarding(false);
+    if (userId) localStorage.setItem(`smartbiz_onboarding_done_${userId}`, 'true');
+  };
 
   if (loading) {
     return <div className="dashboard fade-in"><p style={{textAlign:'center',padding:'4rem',color:'var(--text-muted)'}}>Loading dashboard...</p></div>;
@@ -187,6 +216,7 @@ export default function DashboardPage() {
         <ActivityFeed activities={activities} />
       </div>
 
+      {showOnboarding && <OnboardingModal onClose={handleOnboardingClose} />}
     </div>
   );
 }

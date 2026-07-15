@@ -311,3 +311,35 @@
 .notification-footer-link:hover {
   opacity: 0.8;
 }
+
+/* "Ask about this page" AI button */
+.topbar-ask-ai {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 20px;
+  background: rgba(83, 74, 183, 0.12);
+  border: 1px solid rgba(175, 169, 236, 0.25);
+  color: #afa9ec;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.topbar-ask-ai:hover {
+  background: rgba(83, 74, 183, 0.25);
+  border-color: rgba(175, 169, 236, 0.5);
+}
+
+.topbar-ask-ai:focus-visible {
+  outline: 2px solid rgba(175, 169, 236, 0.6);
+  outline-offset: 1px;
+}
+
+@media (max-width: 640px) {
+  .topbar-ask-ai-text {
+    display: none;
+  }
+}

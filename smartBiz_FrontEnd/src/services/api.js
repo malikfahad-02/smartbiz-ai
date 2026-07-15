@@ -46,6 +46,14 @@ export function handleUnauthorized() {
 }
 
 /**
+ * Fetch the canonical unit-of-measure list (public endpoint, no auth).
+ * Returns the raw { units, labels, groups, default } object so UnitSelect can
+ * consume it directly. Callers should catch/fallback on failure.
+ */
+export const fetchUnits = () =>
+  fetch(`${API_BASE}/api/units`).then((r) => r.json());
+
+/**
  * Generic fetch wrapper with error handling + auth.
  */
 async function request(url, options = {}) {
@@ -111,6 +119,48 @@ export async function sendChat(message, history = []) {
     method: 'POST',
     body: JSON.stringify({ message, history }),
   });
+}
+
+/**
+ * POST /api/chat/feedback
+ * Record a thumbs-down flag on an AI response.
+ * @param {object} feedbackData - { message_id, session_id, user_query, ai_response,
+ *   intent_detected, target_table, feedback_type, user_comment }
+ */
+export async function submitChatFeedback(feedbackData) {
+  return request('/api/chat/feedback', {
+    method: 'POST',
+    body: JSON.stringify(feedbackData),
+  });
+}
+
+/**
+ * GET /api/chat/feedback/stats (Admin)
+ * @param {number} days - look-back window
+ */
+export async function getFeedbackStats(days = 30) {
+  return request(`/api/chat/feedback/stats?days=${days}`);
+}
+
+// ─── Track D: Executive Reporting ────────────────────────────────────────────
+/** GET /api/executive/kpis?range= — cross-module KPI bundle. */
+export async function fetchExecutiveKPIs(range = 'week') {
+  return request(`/api/executive/kpis?range=${range}`);
+}
+
+/** GET /api/executive/summary?range= — cached AI summary (regenerates if stale). */
+export async function fetchExecutiveSummary(range = 'week') {
+  return request(`/api/executive/summary?range=${range}`);
+}
+
+/** POST /api/executive/summary/regenerate?range= — force a fresh summary (Admin). */
+export async function regenerateExecutiveSummary(range = 'week') {
+  return request(`/api/executive/summary/regenerate?range=${range}`, { method: 'POST' });
+}
+
+/** GET /api/executive/kpis/trend?range= — per-day labor-efficiency series. */
+export async function fetchLaborEfficiencyTrend(range = 'week') {
+  return request(`/api/executive/kpis/trend?range=${range}`);
 }
 
 /**
@@ -349,6 +399,71 @@ export async function deleteBomItem(bomId) {
 }
 
 // ============================================
+// Product costing + profit (Track K)
+// ============================================
+
+/** GET /api/production/cost-config/universal — the global default cost config (single row). */
+export async function getUniversalCostConfig() {
+  return normalizeRaw(await request('/api/production/cost-config/universal'));
+}
+
+/** PUT /api/production/cost-config/universal  (admin only) — update the global defaults.
+ * @param {object} payload - { direct_labor_per_unit?, moh_per_unit?, sga_per_unit?,
+ *                             logistics_per_unit?, target_margin_pct? }
+ */
+export async function updateUniversalCostConfig(payload) {
+  return normalizeRaw(await request('/api/production/cost-config/universal', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  }));
+}
+
+/** GET /api/production/cost-config/{sku} — returns the config (creates a default if missing). */
+export async function getCostConfig(productSku) {
+  return normalizeRaw(await request(`/api/production/cost-config/${encodeURIComponent(productSku)}`));
+}
+
+/**
+ * POST /api/production/cost-config  (admin only) — create/update a product's cost config.
+ * @param {object} payload - { product_sku, product_name?, direct_labor_per_unit?, moh_per_unit?,
+ *                             sga_per_unit?, logistics_per_unit?, target_margin_pct?, fixed_selling_price? }
+ */
+export async function upsertCostConfig(payload) {
+  return normalizeRaw(await request('/api/production/cost-config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }));
+}
+
+/** GET /api/production/batch/{id}/cost — immutable cost breakdown (404 if the batch isn't FINISHED). */
+export async function getBatchCost(batchId) {
+  return normalizeRaw(await request(`/api/production/batch/${batchId}/cost`));
+}
+
+/** GET /api/finance/profit-report?date_from&date_to — sales with cost + profit. */
+export async function getProfitReport(dateFrom = '', dateTo = '') {
+  const params = new URLSearchParams();
+  if (dateFrom) params.set('date_from', dateFrom);
+  if (dateTo) params.set('date_to', dateTo);
+  const q = params.toString();
+  return normalizeRaw(await request(`/api/finance/profit-report${q ? `?${q}` : ''}`));
+}
+
+/**
+ * INSERT a new finished-goods product into inventory (qty 0) via the generic HITL executor.
+ * Used by the batch wizard's "New Product" flow (create_batch requires the product to exist).
+ * @param {object} data - { item_name, sku?, quantity?, unit_of_measure?, ... }
+ */
+export async function createInventoryProduct(data) {
+  return request('/api/execute-action', {
+    method: 'POST',
+    body: JSON.stringify({
+      payload: { action: 'INSERT', target_table: 'inventory_items', data: { quantity: 0, ...data } },
+    }),
+  });
+}
+
+// ============================================
 // Supply Chain Management (vendors + purchase orders)
 // ============================================
 // The /api/scm/* endpoints are _ok()-wrapped server-side, so request() already
@@ -403,6 +518,85 @@ export async function getScmForecast() {
 /** POST /api/scm/auto-reorder  (admin only) — manually trigger the reorder scan */
 export async function runAutoReorder() {
   return request('/api/scm/auto-reorder', { method: 'POST' });
+}
+
+/** POST /api/scm/vendors/{id}/email-test  (admin only) — send a sample PO email. */
+export async function testVendorEmail(vendorId) {
+  return request(`/api/scm/vendors/${vendorId}/email-test`, { method: 'POST' });
+}
+
+/** GET /api/scm/email-status — whether Brevo email is configured on the server. */
+export async function getEmailStatus() {
+  return request('/api/scm/email-status');
+}
+
+/**
+ * Create a vendor INCLUDING email fields via the dedicated endpoint.
+ * @param {object} data - { name, contact_person?, contact_phone?, contact_email?,
+ *                          category?, lead_time_days?, address?, notes?,
+ *                          email_enabled?, is_default? }
+ */
+export async function createVendorFull(data) {
+  return request('/api/scm/vendors', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
+/**
+ * Update an existing vendor's fields (e.g. email settings) via PATCH.
+ * @param {number} vendorId
+ * @param {object} newData - fields to change, e.g. { contact_email, email_enabled }
+ */
+export async function updateVendor(vendorId, newData) {
+  return request(`/api/scm/vendors/${vendorId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(newData),
+  });
+}
+
+/** DELETE /api/scm/vendors/{id}  (admin only) — soft-delete (deactivate) a vendor. */
+export async function deleteVendor(vendorId) {
+  return request(`/api/scm/vendors/${vendorId}`, { method: 'DELETE' });
+}
+
+// ── Customers (CRM) ──────────────────────────────────────────────────────────
+
+/** GET /api/customers — all customers (wrapped in { ok, data }). */
+export async function getCustomers() {
+  return request('/api/customers');
+}
+
+/** POST /api/customers — { full_name, email?, phone?, address?, company_name?, notes? } */
+export async function createCustomer(data) {
+  return request('/api/customers', { method: 'POST', body: JSON.stringify(data) });
+}
+
+/** PATCH /api/customers/{id} — update customer fields. */
+export async function updateCustomer(customerId, data) {
+  return request(`/api/customers/${customerId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  });
+}
+
+/** DELETE /api/customers/{id}  (admin only). */
+export async function deleteCustomer(customerId) {
+  return request(`/api/customers/${customerId}`, { method: 'DELETE' });
+}
+
+/** POST /api/hr/employee  (admin only) — { full_name, department?, salary?, base_salary?,
+ *  email?, phone?, address?, employee_code? } */
+export async function createEmployee(data) {
+  return request('/api/hr/employee', { method: 'POST', body: JSON.stringify(data) });
+}
+
+/** PATCH /api/admin/users/{id}/role  (admin only) — role: Admin|Manager|Cashier|Accountant */
+export async function updateUserRole(userId, role) {
+  return request(`/api/admin/users/${userId}/role`, {
+    method: 'PATCH',
+    body: JSON.stringify({ role }),
+  });
 }
 
 /** GET /api/audit-log  (admin only) — immutable audit trail with filters */

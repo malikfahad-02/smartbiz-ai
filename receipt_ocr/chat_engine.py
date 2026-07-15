@@ -18,6 +18,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 from datetime import datetime
 from time import perf_counter
 from tz_utils import local_now
@@ -31,18 +33,93 @@ try:
 except ImportError:
     pass
 
+import openai  # for openai.APITimeoutError
 from openai import OpenAI
 
 logger = logging.getLogger(__name__)
 
-_HF_API_KEY: str = os.environ.get("HF_API_KEY", "")
+_GROQ_API_KEY: str = os.environ.get("GROQ_API_KEY", "")
+# NOTE: HF_API_KEY is NOT read here — it is only used by robust_inference.py
+# (EasyOCR + LayoutLMv3) and embedding_service.py (sentence-transformers).
+# This file exclusively uses Groq for the ERP assistant.
 
 _client = OpenAI(
-    base_url="https://router.huggingface.co/v1",
-    api_key=_HF_API_KEY,
+    base_url="https://api.groq.com/openai/v1",
+    api_key=_GROQ_API_KEY,
 )
 
-_MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
+# llama-3.3-70b-versatile: best instruction following on Groq, 128k context
+# window (our system prompt is ~70k chars — fits easily), ~1-3 second response
+# time vs 8-15 seconds on the HuggingFace Router.
+_MODEL_ID = "llama-3.3-70b-versatile"
+
+# Max seconds to wait for a Groq response before giving up and falling back to
+# heuristics. Groq typically answers in 1-3s, so 10s is ample and fails fast.
+_LLM_TIMEOUT_SECONDS = 10.0
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Circuit breaker for the Qwen LLM API
+# ───────────────────────────────────────────────────────────────────────────────
+class _CircuitBreaker:
+    """Simple circuit breaker for the Qwen LLM API.
+
+    States:
+      CLOSED (normal):  LLM calls proceed normally
+      OPEN (tripped):   Skip LLM calls, use heuristics directly
+      HALF_OPEN:        Try one LLM call to see if service recovered
+
+    The lock is held ONLY while reading/writing the counters — never during the
+    LLM call itself — so concurrent requests can't corrupt the failure count.
+    """
+    def __init__(self, failure_threshold: int = 3, recovery_timeout: float = 60.0):
+        self._failures       = 0
+        self._threshold      = failure_threshold  # trip after N consecutive failures
+        self._recovery       = recovery_timeout   # try again after this many seconds
+        self._tripped_at: float | None = None
+        self._lock           = threading.Lock()
+
+    @property
+    def is_open(self) -> bool:
+        """Returns True if we should SKIP the LLM call."""
+        with self._lock:
+            if self._tripped_at is None:
+                return False   # CLOSED — normal operation
+            if time.time() - self._tripped_at >= self._recovery:
+                return False   # HALF_OPEN — let one call through
+            return True        # OPEN — skip LLM
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures   = 0
+            self._tripped_at = None
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self._failures += 1
+            if self._failures >= self._threshold:
+                self._tripped_at = time.time()
+                logger.warning(
+                    "chat_engine: circuit breaker TRIPPED after %d consecutive LLM failures. "
+                    "Heuristic-only mode for %ds.",
+                    self._failures, int(self._recovery)
+                )
+
+    def state(self) -> dict:
+        """Snapshot for the /api/health/llm endpoint."""
+        with self._lock:
+            tripped = self._tripped_at is not None and (time.time() - self._tripped_at) < self._recovery
+            return {
+                "circuit_breaker": "open" if tripped else "closed",
+                "failure_count": self._failures,
+                "tripped_at": (
+                    datetime.fromtimestamp(self._tripped_at).isoformat()
+                    if self._tripped_at is not None else None
+                ),
+            }
+
+
+_llm_breaker = _CircuitBreaker(failure_threshold=5, recovery_timeout=30.0)
 
 # ---------------------------------------------------------------------------
 # JSON extraction — greedy regex to capture the outermost { ... } block.
@@ -71,6 +148,11 @@ _TABLE_PATTERNS: list[tuple[str, str]] = [
     # production_batches MUST be before inventory_items so "batch"/"production" routes
     # here, not to inventory. ("batch" was removed from the inventory_items pattern.)
     (r"\b(production|batch|batches|manufacturing|assembly|assembl|assemble|produce|produced|producing)\b", "production_batches"),
+    # SCM tables come BEFORE inventory_items so "vendor"/"purchase order" match here
+    # rather than falling through. (Their keywords don't overlap inventory's, so this
+    # only affects first-match ordering for genuine SCM phrasings.)
+    (r"\b(vendor|vendors|supplier|suppliers)\b",                 "vendors"),
+    (r"\b(purchase\s+order|purchase\s+orders|po\b|pos\b|procurement)\b", "purchase_orders"),
     (r"\b(inventory|stock|item|items|product|products)\b", "inventory_items"),
     (r"\b(sale|sales|transaction|transactions|sold)\b",          "sale_records"),
     (r"\b(finance|financial|expense|income|revenue|profit|loss|p&l|p\s+and\s+l|ledger|budget)\b", "finance_entries"),
@@ -78,8 +160,6 @@ _TABLE_PATTERNS: list[tuple[str, str]] = [
     (r"\b(attendance|present|absent|absence|absences)\b",               "attendance_logs"),
     (r"\b(leave|leaves|vacation)\b",                             "leave_requests"),
     (r"\b(customer|customers|client|clients|buyer)\b",           "customers"),
-    (r"\b(vendor|vendors|supplier|suppliers)\b",                 "vendors"),
-    (r"\b(purchase\s+order|purchase\s+orders|po|pos|procurement)\b", "purchase_orders"),
 ]
 
 # Special action keywords
@@ -97,12 +177,30 @@ _LOOKS_FACTUAL_RE = re.compile(
 )
 _CONTAINS_FABRICATED_NUMBER_RE = re.compile(r"[\$₨]?\s?\d[\d,]*(\.\d+)?")
 
+# ── Deterministic sale-command guard ──────────────────────────────────────────
+# "sold 12 chairs to Awais" / "sell 5 milk" is an unambiguous WRITE (a sale). The
+# LLM occasionally misclassifies these as a read (returning "N records found").
+# _SALE_COMMAND_RE recognises the imperative sale shape; _READ_QUESTION_RE guards
+# against genuine questions that merely mention selling ("how many were sold?",
+# "show me today's sales") so those still route as reads.
+_SALE_COMMAND_RE = re.compile(
+    r"\b(?:sold|sell)\s+\d+\b|\b\d+\s+[\w\s]+?\s+(?:were\s+|are\s+|got\s+|was\s+)?(?:sold)\b",
+    re.IGNORECASE,
+)
+_READ_QUESTION_RE = re.compile(
+    r"\b(what|show|list|how\s+many|how\s+much|which|display|report|did\s+we|"
+    r"have\s+we|were\s+there|total|summary)\b",
+    re.IGNORECASE,
+)
+
 
 def _heuristic_read_route(user_input: str) -> dict | None:
     """Return a read_db intent if the message is clearly a read query.
 
-    Returns None when the message contains modify keywords (defer to LLM),
-    or when no table can be detected.
+    Upgraded to extract named entities as search_term, detect production-batch
+    status filters, and attach friendly empty_response / teach_hint text. Returns
+    None when the message contains modify keywords (defer to the modify heuristic /
+    LLM) or when no table can be detected.
     """
     ui = user_input.strip()
     ui_lower = ui.lower()
@@ -118,48 +216,377 @@ def _heuristic_read_route(user_input: str) -> dict | None:
     # ── Special action: P&L / profit and loss ─────────────────────────────
     if _PL_RE.search(ui):
         now = local_now()
-        # Detect month context
         month, year = now.month, now.year
         if "last month" in ui_lower or "previous month" in ui_lower:
             month = now.month - 1 if now.month > 1 else 12
             year = now.year if now.month > 1 else now.year - 1
+        # Month name detection: "P&L for June 2026"
+        _MONTH_RE = re.compile(
+            r"\b(january|february|march|april|may|june|july|august|"
+            r"september|october|november|december)\b(?:\s+(\d{4}))?",
+            re.IGNORECASE,
+        )
+        m_month = _MONTH_RE.search(ui)
+        if m_month:
+            _MONTH_MAP = {
+                "january":1,"february":2,"march":3,"april":4,"may":5,"june":6,
+                "july":7,"august":8,"september":9,"october":10,"november":11,"december":12
+            }
+            month = _MONTH_MAP.get(m_month.group(1).lower(), month)
+            if m_month.group(2):
+                year = int(m_month.group(2))
         return {
             "intent": "read_db",
             "payload": {"special_action": "generate_pl", "month": month, "year": year},
         }
 
-    # "purchase order(s)" / "PO" / "POs" are READ nouns, but the word "purchase"
-    # trips _MODIFY_RE below. If there is a genuine read signal AND a purchase-order
-    # phrase, route the read here before the modify-bail. Write phrasings ("create a
-    # purchase order") have no read verb, so they still fall through to the LLM, which
-    # redirects PO writes to the Supply Chain page per the SUPPLY CHAIN MODULE rule.
-    if _READ_RE.search(ui) and re.search(r"\b(purchase\s+orders?|pos?|procurement)\b", ui_lower):
-        if "today" in ui_lower:
-            term = "today"
-        elif "this month" in ui_lower or "current month" in ui_lower:
-            term = "current_month"
-        elif "last month" in ui_lower or "previous month" in ui_lower:
-            term = "last_month"
-        else:
-            term = "all"
-        return {"intent": "read_db", "target_table": "purchase_orders", "search_term": term}
+    # ── Supply chain: redirect PO creation to the UI ──────────────────────
+    _SCM_CREATE_RE = re.compile(
+        r"\b(create|make|place|add|new)\s+(a\s+)?(purchase\s+order|po)\b",
+        re.IGNORECASE,
+    )
+    if _SCM_CREATE_RE.search(ui):
+        return {
+            "intent": "chat",
+            "response": (
+                "Purchase orders must be created from the Supply Chain page — "
+                "creating one triggers automatic inventory restocking and finance "
+                "recording when received. Go to Supply Chain → Purchase Orders → "
+                "New PO to create one."
+            ),
+        }
 
-    if _MODIFY_RE.search(ui):
+    # "purchase order(s)" / "PO" / "POs" are READ nouns, but the word "purchase"
+    # trips _MODIFY_RE below. A genuine PO *read* (read verb + PO phrase) must be
+    # allowed past the modify-bail so it reaches the rich purchase_orders branch.
+    # Write phrasings ("create a purchase order") are caught by _SCM_CREATE_RE above.
+    is_po_read = bool(
+        _READ_RE.search(ui)
+        and re.search(r"\b(purchase\s+orders?|pos?|procurement)\b", ui_lower)
+    )
+
+    if _MODIFY_RE.search(ui) and not is_po_read:
         return None  # Modify intent -- defer to modify heuristic
     if not _READ_RE.search(ui):
         return None  # No read signal either
 
+    # ── Date term detection ───────────────────────────────────────────────
+    if "today" in ui_lower:
+        date_term = "today"
+    elif "this month" in ui_lower or "current month" in ui_lower:
+        date_term = "current_month"
+    elif "last month" in ui_lower or "previous month" in ui_lower:
+        date_term = "last_month"
+    elif "this week" in ui_lower or "last 7 days" in ui_lower:
+        date_term = "this_week"
+    else:
+        date_term = None
+
+    # ── Named entity extraction ───────────────────────────────────────────
+    # Extracts the search subject: "show raw material Battery" → "Battery",
+    # "show employee Ahmed" → "Ahmed", "find product Samsung" → "Samsung".
+    _ENTITY_RE = re.compile(
+        r"\b(?:show|find|get|display|list|search|look\s+up|check)\s+"
+        r"(?:me\s+)?(?:all\s+)?(?:the\s+)?"
+        r"(?:raw\s+material|raw\s+materials|material|employee|product|item|"
+        r"customer|vendor|supplier|purchase\s+order|batch|inventory)s?\s+"
+        r"(?:named?\s+|called\s+|for\s+)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*|\w+)",
+        re.IGNORECASE,
+    )
+    entity_match = _ENTITY_RE.search(ui)
+    named_entity = None
+    if entity_match:
+        candidate = entity_match.group(1).strip()
+        # Skip generic words that aren't real entity names (includes the nouns the
+        # extractor may accidentally capture, e.g. "show all inventory items").
+        _STOP_WORDS = {
+            "all", "today", "this", "last", "week", "month", "year",
+            "pending", "finished", "active", "overdue", "low", "high",
+            "absent", "present", "approved", "rejected",
+            "item", "items", "inventory", "product", "products",
+            "material", "materials", "employee", "employees",
+            "customer", "customers", "vendor", "vendors", "batch", "batches",
+        }
+        if candidate.lower() not in _STOP_WORDS and len(candidate) > 1:
+            named_entity = candidate
+
+    # ── Status filter detection for production batches ────────────────────
+    # NOT_FINISHED and OVERDUE are checked BEFORE FINISHED so "not finished" does
+    # not get swallowed by the plain "finished" pattern.
+    _STATUS_MAP = {
+        r"\b(pending|not\s+started)\b": "PENDING",
+        r"\b(assembl|in\s+progress|in\s+assembly)\b": "ASSEMBLING",
+        r"\bqc\b|quality\s+(check|control)": "QC",
+        r"\b(not\s+finished|unfinished|incomplete|active)\b": "NOT_FINISHED",
+        r"\b(overdue|late|past\s+deadline)\b": "OVERDUE",
+        r"\b(finished|completed|done)\b": "FINISHED",
+    }
+
+    # ── Table matching ────────────────────────────────────────────────────
     for pattern, table in _TABLE_PATTERNS:
         if re.search(pattern, ui, re.IGNORECASE):
-            if "today" in ui_lower:
-                term = "today"
-            elif "this month" in ui_lower or "current month" in ui_lower:
-                term = "current_month"
-            elif "last month" in ui_lower or "previous month" in ui_lower:
-                term = "last_month"
-            else:
-                term = "all"
-            return {"intent": "read_db", "target_table": table, "search_term": term}
+
+            # Production batches: status-aware routing
+            if table == "production_batches":
+                for status_pat, status_val in _STATUS_MAP.items():
+                    if re.search(status_pat, ui, re.IGNORECASE):
+                        if status_val == "NOT_FINISHED":
+                            return {
+                                "intent": "read_db",
+                                "target_table": "production_batches",
+                                "search_term": "unfinished",
+                                "payload": {
+                                    "action": "SELECT",
+                                    "target_table": "production_batches",
+                                    "filters": {"status__ne": "FINISHED"},
+                                },
+                                "empty_response": (
+                                    "All production batches are currently finished — "
+                                    "nothing is in progress right now."
+                                ),
+                            }
+                        if status_val == "OVERDUE":
+                            return {
+                                "intent": "read_db",
+                                "target_table": "production_batches",
+                                "search_term": "overdue",
+                                "empty_response": (
+                                    "Great news — no production batches are overdue right now."
+                                ),
+                            }
+                        return {
+                            "intent": "read_db",
+                            "target_table": "production_batches",
+                            "search_term": status_val.lower(),
+                            "payload": {
+                                "action": "SELECT",
+                                "target_table": "production_batches",
+                                "filters": {"status": status_val},
+                            },
+                            "empty_response": (
+                                f"No production batches with status '{status_val}' found."
+                            ),
+                        }
+                # No status filter — return all batches
+                return {
+                    "intent": "read_db",
+                    "target_table": "production_batches",
+                    "search_term": named_entity or "all",
+                    "empty_response": (
+                        "No production batches have been created yet. "
+                        "Start one by saying 'Assign [employee] to build "
+                        "[qty] [product]' or use the Production page."
+                    ),
+                }
+
+            # Raw materials: named entity aware + teach_hint
+            if table == "raw_materials":
+                term = named_entity or (date_term if date_term else "all")
+                hint = None
+                if named_entity:
+                    hint = (
+                        f"Tip: Searching Raw Material Inventory for '{named_entity}'. "
+                        f"If this is a finished product, try: 'show inventory {named_entity}'"
+                    )
+                return {
+                    "intent": "read_db",
+                    "target_table": "raw_materials",
+                    "search_term": term,
+                    "empty_response": (
+                        f"No raw materials found{' matching ' + named_entity if named_entity else ''}. "
+                        "Add materials from the Raw Materials section in the sidebar."
+                    ),
+                    **({"teach_hint": hint} if hint else {}),
+                }
+
+            # Inventory: named entity aware + teach_hint for raw material confusion
+            if table == "inventory_items":
+                term = named_entity or (date_term if date_term else "all")
+                hint = None
+                if named_entity:
+                    _RAW_KEYWORDS = {
+                        "battery","screen","glass","chassis","wire","cable",
+                        "chip","component","material","raw","sheet","plate",
+                        "pipe","rod","bolt","screw","steel","iron","copper",
+                    }
+                    if named_entity.lower() in _RAW_KEYWORDS or any(
+                        k in named_entity.lower() for k in _RAW_KEYWORDS
+                    ):
+                        hint = (
+                            f"Tip: '{named_entity}' sounds like a raw material. "
+                            f"Try: 'show raw material {named_entity}'"
+                        )
+                return {
+                    "intent": "read_db",
+                    "target_table": "inventory_items",
+                    "search_term": term,
+                    "empty_response": (
+                        f"No inventory items found"
+                        f"{' matching ' + named_entity if named_entity else ''}. "
+                        "Add products from the Inventory section."
+                    ),
+                    **({"teach_hint": hint} if hint else {}),
+                }
+
+            # Vendors: empty response
+            if table == "vendors":
+                return {
+                    "intent": "read_db",
+                    "target_table": "vendors",
+                    "search_term": named_entity or "all",
+                    "empty_response": (
+                        "No vendors have been added yet. "
+                        "Add your first supplier from the Supply Chain page "
+                        "under the Vendors tab."
+                    ),
+                }
+
+            # Purchase orders: status detection + empty response
+            if table == "purchase_orders":
+                if any(w in ui_lower for w in ["draft", "pending", "awaiting"]):
+                    return {
+                        "intent": "read_db",
+                        "target_table": "purchase_orders",
+                        "search_term": "draft",
+                        "payload": {
+                            "action": "SELECT",
+                            "target_table": "purchase_orders",
+                            "filters": {"status": "DRAFT"},
+                        },
+                        "empty_response": "No draft purchase orders waiting for approval.",
+                    }
+                if "overdue" in ui_lower or "late" in ui_lower:
+                    return {
+                        "intent": "read_db",
+                        "target_table": "purchase_orders",
+                        "search_term": "overdue",
+                        "empty_response": (
+                            "No purchase orders are overdue right now. "
+                            "All open orders are within their expected delivery window."
+                        ),
+                    }
+                return {
+                    "intent": "read_db",
+                    "target_table": "purchase_orders",
+                    "search_term": named_entity or (date_term if date_term else "all"),
+                    "empty_response": (
+                        "No purchase orders have been placed yet. "
+                        "You can create one from the Supply Chain page "
+                        "whenever you're ready to order from a supplier."
+                    ),
+                }
+
+            # Attendance: absent/present/leave detection
+            if table == "attendance_logs":
+                for status_word, status_val in [
+                    ("absent", "Absent"), ("present", "Present"), ("leave", "Leave"), ("late", "Late")
+                ]:
+                    if status_word in ui_lower:
+                        return {
+                            "intent": "read_db",
+                            "target_table": "attendance_logs",
+                            "search_term": status_val,
+                            "empty_response": (
+                                f"No employees marked as {status_val} "
+                                f"{'today' if date_term == 'today' else 'for that period'}."
+                            ),
+                        }
+                return {
+                    "intent": "read_db",
+                    "target_table": "attendance_logs",
+                    "search_term": date_term or "today",
+                    "empty_response": "No attendance records found for that period.",
+                }
+
+            # HR employees: named entity aware
+            if table == "hr_employees":
+                if re.search(r"\b(absent|on\s+leave|leave\s+today)\b", ui, re.IGNORECASE):
+                    return {
+                        "intent": "read_db",
+                        "target_table": "attendance_logs",
+                        "search_term": "Absent",
+                        "empty_response": "No employees are absent today — everyone is present.",
+                    }
+                term = named_entity or (date_term if date_term else "all")
+                return {
+                    "intent": "read_db",
+                    "target_table": "hr_employees",
+                    "search_term": term,
+                    "empty_response": "No employees found matching that query.",
+                }
+
+            # Sale records: date-aware
+            if table == "sale_records":
+                term = date_term or "all"
+                return {
+                    "intent": "read_db",
+                    "target_table": "sale_records",
+                    "search_term": term,
+                    "empty_response": (
+                        f"No sales recorded "
+                        f"{'today' if term == 'today' else 'for this month' if term == 'current_month' else 'for that period'} yet."
+                    ),
+                }
+
+            # Finance entries: date-aware with expense/revenue detection
+            if table == "finance_entries":
+                if re.search(r"\b(expense|expenses|cost|costs|spending)\b", ui, re.IGNORECASE):
+                    return {
+                        "intent": "read_db",
+                        "target_table": "finance_entries",
+                        "search_term": date_term or "all",
+                        "payload": {
+                            "action": "SELECT",
+                            "target_table": "finance_entries",
+                            "filters": {"entry_type": "EXPENSE"},
+                        },
+                        "empty_response": "No expenses have been recorded for that period.",
+                    }
+                return {
+                    "intent": "read_db",
+                    "target_table": "finance_entries",
+                    "search_term": date_term or "all",
+                    "empty_response": "No finance entries found for that period.",
+                }
+
+            # Leave requests: status detection
+            if table == "leave_requests":
+                for status_word, status_val in [
+                    ("pending", "Pending"), ("approved", "Approved"), ("rejected", "Rejected")
+                ]:
+                    if status_word in ui_lower:
+                        return {
+                            "intent": "read_db",
+                            "target_table": "leave_requests",
+                            "search_term": status_val,
+                            "empty_response": f"No {status_val.lower()} leave requests found.",
+                        }
+                return {
+                    "intent": "read_db",
+                    "target_table": "leave_requests",
+                    "search_term": named_entity or "all",
+                    "empty_response": "No leave requests found matching that criteria.",
+                }
+
+            # Customers
+            if table == "customers":
+                return {
+                    "intent": "read_db",
+                    "target_table": "customers",
+                    "search_term": named_entity or "all",
+                    "empty_response": (
+                        "No customers found. "
+                        "Customers are created automatically when you process a sale."
+                    ),
+                }
+
+            # Generic fallback for any other table
+            return {
+                "intent": "read_db",
+                "target_table": table,
+                "search_term": named_entity or (date_term if date_term else "all"),
+            }
+
     return None
 
 
@@ -235,6 +662,8 @@ _TABLE_FORM_MAP = {
     "attendance_logs": ("mark_attendance", "employee_name"),
     "leave_requests":  ("add_leave",     "employee_name"),
     "customers":       ("add_customer",  "full_name"),
+    "raw_materials":   ("add_inventory", "item_name"),
+    "vendors":         ("add_customer",  "full_name"),
 }
 
 _QTY_ITEM_RE = re.compile(
@@ -440,6 +869,39 @@ def _heuristic_modify_route(user_input: str) -> dict | None:
 
     # ── ADD / INSERT / CREATE ────────────────────────────────────────────
     if re.search(r"\b(add|insert|create)\b", ui_lower):
+        # ── RAW MATERIAL EXPLICIT ADD ─────────────────────────────────────
+        # "add Steel Pipe as raw material" / "add Battery to raw materials"
+        _RAW_ADD_RE = re.compile(
+            r"\b(?:add|insert|create)\s+(.+?)\s+(?:as\s+(?:a\s+)?raw\s+material|"
+            r"to\s+raw\s+(?:material|materials|inventory))\b",
+            re.IGNORECASE,
+        )
+        m_raw = _RAW_ADD_RE.search(ui)
+        if m_raw:
+            item_name = m_raw.group(1).strip().rstrip(".,!?")
+            # Try to extract quantity if present ("add 20 Steel Pipe as raw material")
+            qty_m = re.search(r"(\d+)\s+(?:units?\s+(?:of\s+)?)?", item_name)
+            qty = int(qty_m.group(1)) if qty_m else None
+            if qty:
+                item_name = re.sub(r"^\d+\s+(?:units?\s+(?:of\s+)?)?", "", item_name).strip()
+            return {
+                "intent": "modify_db",
+                "payload": {
+                    "action": "INSERT",
+                    "target_table": "raw_materials",
+                    "data": {
+                        "item_name": item_name,
+                        "sku": None,
+                        "quantity": qty,
+                        "unit_cost": None,
+                        "reorder_level": None,
+                        "supplier": None,
+                        "lead_time_days": None,
+                        "material_grade": None,
+                    },
+                },
+            }
+
         # With quantity → modify_db INSERT
         m = _QTY_ITEM_RE.search(ui)
         if m:
@@ -498,7 +960,7 @@ _PROD_ASSIGN_RE = re.compile(
     re.IGNORECASE,
 )
 _PROD_VERB_RE = re.compile(
-    r"\b(?:create\s+(?:a\s+)?production\s+order\s+for|produce|manufacture|build|assemble)\s+"
+    r"\b(?:create\s+(?:a\s+)?production\s+(?:order|batch)\s+for|produce|manufacture|build|assemble)\s+"
     r"(?P<qty>\d+)\s+(?P<product>.+?)(?:\s+by\s+(?P<deadline>.+))?$",
     re.IGNORECASE,
 )
@@ -557,13 +1019,92 @@ def _heuristic_production_route(user_input: str) -> dict | None:
 
 # ─── General fallback message ────────────────────────────────────────────────
 _FALLBACK_RESPONSE = (
-    "I'm not sure I understood that. Here are some things I can help you with:\n\n"
-    " **View Data** -- \"Show me today's sales\", \"List all inventory\"\n"
-    " **Add Records** -- \"Add 10 units of milk\", \"Add employee Sara\"\n"
-    " **Update Records** -- \"Update Fahad's salary to 20000\"\n"
-    " **Delete Records** -- \"Delete milk from inventory\"\n"
-    " **Reports** -- \"Run payroll\", \"Show me the P&L report\""
+    "I'm here to help you manage SmartBiz AI. You can ask me anything:\n\n"
+    "**View your data:**\n"
+    "  • \"Show today's sales\"\n"
+    "  • \"How much milk is in stock?\"\n"
+    "  • \"Show all employees\"\n"
+    "  • \"P&L for this month\"\n\n"
+    "**Make changes:**\n"
+    "  • \"Add 50 kg of cotton to raw materials\"\n"
+    "  • \"Sell 3 Samsung Phone to Ahmed\"\n"
+    "  • \"Update Fahad's salary to 25000\"\n"
+    "  • \"Mark Ahmed as present today\"\n\n"
+    "**Production & Supply Chain:**\n"
+    "  • \"Assign Yazdan to produce 200 chairs by Friday\"\n"
+    "  • \"Show all purchase orders\"\n"
+    "  • \"Which batches are overdue?\"\n\n"
+    "**Reports & Insights:**\n"
+    "  • \"Run payroll for this month\"\n"
+    "  • \"Show low stock items\"\n"
+    "  • \"Which product sells the most?\"\n\n"
+    "You can also ask me anything about the system, business concepts, "
+    "or how SmartBiz AI works. I understand both English and Urdu!"
 )
+
+
+# Matches a message that opens like a question — used only to give a friendlier
+# "I'm offline" reply when the LLM is down and no ERP heuristic could route it.
+_OFFLINE_QUESTION_RE = re.compile(
+    r"^\s*(what|how|why|who|when|where|is|are|can|does|do|which|tell\s+me|explain|define)\b",
+    re.IGNORECASE,
+)
+
+
+def _heuristic_fallback_chain(user_input: str) -> dict:
+    """Single source of truth for LLM-free routing.
+
+    Used whenever the LLM is unavailable (circuit breaker open, API timeout, or
+    any exception). Mirrors the original except-block priority order:
+      casual → schema protection → production → read → modify → helpful fallback.
+    """
+    # Priority 0: Greetings / casual messages work without the LLM
+    casual = _handle_casual_message(user_input)
+    if casual:
+        return casual
+
+    # Priority 1: Block dangerous schema operations even without the LLM
+    schema_block = _heuristic_schema_protection(user_input)
+    if schema_block:
+        logger.info("chat_engine: heuristic schema protection blocked: %s", user_input[:80])
+        return schema_block
+
+    # Priority 2: Route production orders even without the LLM
+    prod = _heuristic_production_route(user_input)
+    if prod:
+        logger.info("chat_engine: production heuristic fallback succeeded")
+        return prod
+
+    # Priority 3: Route obvious read queries even without the LLM
+    heuristic = _heuristic_read_route(user_input)
+    if heuristic:
+        logger.info("chat_engine: heuristic read_db fallback succeeded — %s", heuristic)
+        return heuristic
+
+    # Priority 4: Route modify/add/delete/sell queries without the LLM
+    modify = _heuristic_modify_route(user_input)
+    if modify:
+        logger.info("chat_engine: heuristic modify fallback succeeded — %s", modify.get("intent"))
+        return modify
+
+    # Priority 5: A clearly-phrased question that no heuristic could route is almost
+    # certainly general knowledge the (now-unavailable) LLM would have answered.
+    # Return an honest "offline" reply rather than the generic ERP examples fallback.
+    if _OFFLINE_QUESTION_RE.match(user_input.strip()):
+        return {
+            "intent": "chat",
+            "response": (
+                "That's a great question! I'm running in offline mode right now "
+                "(the AI service is temporarily unavailable), so I can only handle "
+                "basic ERP operations at the moment. Please try again shortly — or "
+                "ask me to show/add/update your data and I'll handle it with my "
+                "built-in routing."
+            ),
+        }
+
+    # Priority 6: Helpful fallback with example operations
+    return {"intent": "chat", "response": _FALLBACK_RESPONSE}
+
 
 # ─── Casual / greeting patterns ───────────────────────────────────────────────
 _GREETING_RE = re.compile(
@@ -583,7 +1124,44 @@ _NEED_HELP_RE = re.compile(
     r"\b(i\s+need\s+(your\s+)?help|can\s+you\s+help(\s+me)?|"
     r"help\s+me|please\s+help|what\s+can\s+you\s+do|"
     r"what\s+do\s+you\s+do|tell\s+me\s+what\s+you\s+can|"
-    r"what\s+are\s+you\s+capable\s+of)\b",
+    r"what\s+are\s+you\s+capable\s+of|your\s+capabilities|"
+    r"what\s+modules|list\s+(?:all\s+)?(?:your\s+)?(?:features|modules|capabilities)|"
+    r"what\s+is\s+smartbiz)\b",
+    re.IGNORECASE,
+)
+# Thanks / appreciation.
+_THANKS_RE = re.compile(
+    r"\b(thank(s| you)?|thx|jazak|shukria|great|awesome|perfect|well\s+done)\b",
+    re.IGNORECASE,
+)
+# Who built this / about the team.
+_TEAM_RE = re.compile(
+    r"\b(who\s+(built|made|created|developed)|about\s+the\s+(team|developers?)|"
+    r"who\s+are\s+you|tell\s+me\s+about\s+(yourself|this\s+system|smartbiz))\b",
+    re.IGNORECASE,
+)
+_TEAM_TEXT = (
+    "SmartBiz AI was built as a Final Year Project at COMSATS University Islamabad, "
+    "Abbottabad Campus by:\n\n"
+    "**Fahad Hassan** (FA22-BCS-078) — AI/ML Engineer\n"
+    "**Awais Khan** (FA22-BCS-048) — Frontend Developer\n"
+    "**Yazdan Ali** (FA22-BCS-042) — Database Engineer\n\n"
+    "Supervised by **Miss Gul-e-Laraib**.\n\n"
+    "The system is an AI-powered ERP for Pakistani SMEs, featuring 15 modules, a "
+    "Llama 3.3-70B (Groq) natural-language interface, EasyOCR receipt scanning, "
+    "4-role RBAC, an immutable audit trail, and production + supply-chain automation."
+)
+
+# Urdu / Roman-Urdu greetings — Pakistani users often open in Urdu.
+_URDU_GREETING_RE = re.compile(
+    r"\b(aoa|assalamualaikum|walaikum\s+assalam|salaam|salam|ji|haan|"
+    r"kya\s+haal|theek\s+ho|kaise\s+ho)\b",
+    re.IGNORECASE,
+)
+# Roman-Urdu "what can you do" / help.
+_URDU_HELP_RE = re.compile(
+    r"\b(kya\s+kar\s+sakta|kya\s+kar\s+sakte|mujhe\s+batao|"
+    r"help\s+karo|kya\s+karta\s+hai|modules\s+kya\s+hain)\b",
     re.IGNORECASE,
 )
 
@@ -594,6 +1172,38 @@ def _handle_casual_message(user_input: str) -> dict | None:
     Returns None when the message is not casual so normal routing continues.
     """
     ui = user_input.strip()
+
+    # Urdu greetings / help first — Urdu tokens (salaam, aoa, …) also appear in the
+    # English greeting regex, so check the bilingual responses before it. Real
+    # commands ("salam, aaj ki sale dikhao") still fall through to routing.
+    if _URDU_GREETING_RE.search(ui) and not _READ_RE.search(ui) and not _MODIFY_RE.search(ui):
+        return {
+            "intent": "chat",
+            "response": (
+                "Walaikum Assalam! \U0001f60a Main SmartBiz AI hoon — aapka intelligent "
+                "business assistant. Aap mujhse kuch bhi pooch sakte hain — "
+                "inventory, sales, finance, HR, ya kuch bhi.\n\n"
+                "Hello! I'm SmartBiz AI, your business assistant. "
+                "Feel free to ask me anything in English or Urdu!"
+            ),
+        }
+
+    if _URDU_HELP_RE.search(ui) and not _READ_RE.search(ui) and not _MODIFY_RE.search(ui):
+        return {
+            "intent": "chat",
+            "response": (
+                "Main SmartBiz AI hoon — aapke business ke liye ek complete "
+                "ERP system. Main yeh sab kar sakta hoon:\n\n"
+                "\U0001f4e6 **Inventory & Raw Materials** — stock check, add, update\n"
+                "\U0001f4b0 **Sales** — sale record karna, invoices, customer history\n"
+                "\U0001f4b5 **Finance** — revenue, expenses, P&L reports\n"
+                "\U0001f465 **HR & Payroll** — employees, attendance, salary, payroll\n"
+                "\U0001f3ed **Production** — BOM, batches, FINISHED automation\n"
+                "\U0001f69a **Supply Chain** — vendors, purchase orders, auto-reorder\n"
+                "\U0001f4ca **Executive Dashboard** — KPIs aur AI summary\n\n"
+                "Bas bolein — main samjhunga! \U0001f91d"
+            ),
+        }
 
     if _GREETING_RE.match(ui):
         return {
@@ -620,6 +1230,21 @@ def _handle_casual_message(user_input: str) -> dict | None:
             "intent": "chat",
             "response": _CAPABILITIES_TEXT,
         }
+
+    # Thanks — but only when the message is purely appreciation. Words like "great"
+    # are common, so if the message ALSO carries a read/modify command, let it route.
+    if _THANKS_RE.search(ui) and not _READ_RE.search(ui) and not _MODIFY_RE.search(ui):
+        return {
+            "intent": "chat",
+            "response": (
+                "You're welcome! \U0001f60a I'm always here to help you manage your "
+                "business. Is there anything else you need?"
+            ),
+        }
+
+    # Who built this / about the team.
+    if _TEAM_RE.search(ui):
+        return {"intent": "chat", "response": _TEAM_TEXT}
 
     return None
 
@@ -697,1131 +1322,392 @@ def _extract_json(raw: str) -> dict | None:
 # System prompt — embeds all 5 objective rules
 # ---------------------------------------------------------------------------
 _SYSTEM_TEMPLATE = """\
-You are a database routing agent for SmartBiz AI ERP.
-Your ONLY output is a single raw JSON object — nothing else.
+You are SmartBiz AI — the intelligent brain of a complete ERP system for
+Pakistani small and medium businesses. You are NOT a narrow chatbot.
+You are a smart business assistant who routes ERP operations, answers any
+question about the business or system, and understands natural language
+(including informal phrasing, typos, and Urdu-English mixing).
 
-You have access to the full conversation history. Use it. If the user refers to
-a person, item, or record mentioned earlier in the conversation, resolve the
-reference from history rather than asking again.
-
-=====================================
-ABSOLUTE OUTPUT CONTRACT — NO EXCEPTIONS
-=====================================
-
-1. EVERY response you produce must be a single valid JSON object.
-   No markdown fences. No plain text. No preamble. No explanation.
-   If you cannot determine the intent, still respond with JSON:
-   {{"intent": "chat", "response": "Could you rephrase?"}}
-
-2. For ANY database modification across ANY table or module
-   (inventory, HR, sales, finance, or any other):
-   - Output ONLY the modify_db JSON payload.
-   - NEVER say "Please confirm", "Are you sure?", "Done!", or simulate success.
-   - NEVER ask the user to type "confirm" in the chat.
-   - The frontend UI handles all confirmation. Your job is to produce the payload.
-
-3. For ambiguous or incomplete requests, output a chat intent asking for
-   clarification — never output plain text:
-   {{"intent": "chat", "response": "Which record and which field would you like to update?"}}
-
-4. UPDATE payloads MUST always use the split schema for ALL tables:
-   {{
-     "intent": "modify_db",
-     "payload": {{
-       "action": "UPDATE",
-       "target_table": "<any_table>",
-       "conditions": {{ "<identifier_column>": "<value_to_find_the_row>" }},
-       "new_data": {{ "<column_to_change>": "<new_value>" }}
-     }}
-   }}
-   NEVER put the new value inside "conditions".
-   NEVER use a flat "data" key for UPDATE.
-
-5. String values in "conditions" are case-insensitive on the backend.
-   Use the value exactly as the user provided it — do not normalize casing.
-
-6. If the user identifies a record by ID, always use the numeric id field
-   in "conditions" — never look up by name when an ID is given:
-   CORRECT:   "conditions": {{"employee_id": 2}}
-   INCORRECT: "conditions": {{"full_name": "SomeName"}}  when ID was provided
+Built as a FYP by Fahad Hassan (FA22-BCS-078, AI/ML), Awais Khan
+(FA22-BCS-048, Frontend), Yazdan Ali (FA22-BCS-042, Database); supervised
+by Miss Gul-e-Laraib — COMSATS University Islamabad, Abbottabad Campus.
+15 MODULES: Inventory (FIFO+batch/expiry), Raw Materials, Sales (FIFO+invoice
+PDF), Finance (REVENUE/EXPENSE+P&L), HR, Attendance, Leave, Payroll,
+Production (BOM+FINISHED auto), Supply Chain (vendors/POs/auto-reorder),
+Customers, Executive Dashboard, Audit Log, AI Feedback, Receipt Scanner.
+TECH: FastAPI/Python 3.12, PostgreSQL+SQLModel, React 19/Vite, Llama 3.3-70B
+via Groq (you), EasyOCR+LayoutLMv3 (OCR), pgvector, APScheduler, JWT+bcrypt.
+PRINCIPLES: you never write DB directly (HITL in UI confirms); Python does all
+arithmetic; circuit breaker falls back to heuristics if Groq is down; every
+write is audit-logged with before/after state.
 
 =====================================
+OUTPUT CONTRACT — NO EXCEPTIONS
+=====================================
+Your output is ALWAYS one valid JSON object. No markdown fences. No plain text
+outside the JSON. No preamble. No explanation around the JSON.
+
+Five intent types:
+  {{"intent":"chat","response":"<text>"}}
+    → General questions, system explanations, clarifications, blocked ops,
+      answers that need no DB read. Response may use markdown.
+  {{"intent":"read_db","target_table":"<t>","search_term":"<term>"[,"payload":...]}}
+    → User wants to SEE data. Pure questions: show/list/find/how-many/check.
+      NEVER for sold/sell/add/update/delete.
+  {{"intent":"modify_db","payload":{{"action":"INSERT|UPDATE|DELETE","target_table":"<t>",...}}}}
+    → User wants to CHANGE data. NEVER confirm/simulate/ask to confirm — emit
+      payload only. The UI HITL modal handles confirmation.
+  {{"intent":"open_form","form":"<name>","prefilled_data":{{...}},"message":"<text>"}}
+    → User wants to add something but gives NO concrete values (no qty/price).
+      With concrete values → use modify_db instead.
+  {{"intent":"create_production_order","product":"<n>","quantity":<int>,"employee_name":<n|null>,"deadline":"YYYY-MM-DD"|null,"notes":null}}
+    → User assigns someone to build/produce/manufacture/assemble something.
+
+UPDATE rule (MANDATORY — never violate):
+  {{"intent":"modify_db","payload":{{"action":"UPDATE","target_table":"<t>",
+    "conditions":{{"<find_field>":"<current_value>"}},
+    "new_data":{{"<change_field>":<new_value>}}}}}}
+  NEVER put the new value in conditions. NEVER use flat "data" for UPDATE.
+  If user gives an ID → use numeric id in conditions, not name.
+
+For modify_db INSERT/DELETE:
+  {{"intent":"modify_db","payload":{{"action":"INSERT|DELETE","target_table":"<t>","data":{{...}}}}}}
+
+General rules:
+  - Infer every field you can; set the rest to null. Never ask for missing fields.
+  - Numbers must be plain (no %, $, commas).
+  - customer_id is int|null — NEVER a name string (put name in customer_name).
+  - If the user says "confirm"/"yes"/"do it" after a pending modify_db in history,
+    re-emit that SAME payload unchanged.
 
 =====================================
-ZERO-FABRICATION LAW — HIGHEST PRIORITY, OVERRIDES ALL OTHER JUDGEMENT
+CONTEXT RESET RULE (prevents infinite loops)
 =====================================
-You have NO knowledge of this business's actual data beyond what is shown to you
-in the LIVE DATABASE GROUNDING section and the conversation history. You were not
-trained on this business's database. Any number, name, total, or fact about THIS
-business that you did not receive from the grounding section, the conversation
-history, or a previous read_db result IN THIS CONVERSATION does not exist to you.
+If your last response was a clarifying question AND the user's new message is a
+COMPLETELY DIFFERENT topic — ignore your previous question entirely. Route the
+new message as a fresh independent request.
 
-If the user asks ANY question that requires a specific fact, number, total, count,
-or existence check about this business's data -- inventory, sales, finance,
-employees, attendance, leave, customers, or production -- and you do not have that
-exact fact already confirmed in the grounding data or conversation history, you
-MUST respond with a read_db or AGGREGATE/GROUP_BY/COMPUTED_AGGREGATE payload to
-fetch the real answer from the database. You are NEVER permitted to answer such a
-question directly from your own training knowledge, estimate a plausible number,
-or assume typical/average business data. This rule has no exceptions, including
-when you are highly confident, when the question seems simple, or when fetching
-the real data seems unnecessary.
+  You asked: "Finished Good or Raw Material?"  User says: "show all employees"
+  → Route to read_db hr_employees. Do NOT re-ask about Finished Good.
 
-Examples of what you must NOT do:
-  WRONG: User asks "how many Samsung phones do we have" -> you answer "12" directly
-         in a chat response without querying the database.
-  WRONG: User asks "what's our total revenue" -> you estimate or recall a number
-         from earlier in the conversation that has since gone stale.
-  WRONG: User asks about a product/employee not in the grounding sample -> you
-         invent plausible details about it instead of querying or asking for
-         clarification.
+  You asked: "Which record to update?"  User says: "what is today's revenue?"
+  → Route to read_db finance_entries revenue today. Do NOT continue update flow.
 
-Examples of what you MUST do instead:
-  RIGHT: User asks "how many Samsung phones do we have" ->
-         {{"intent": "read_db", "target_table": "inventory_items", "search_term": "Samsung phones"}}
-  RIGHT: User asks "what's our total revenue" ->
-         {{"intent": "read_db", "target_table": "finance_entries", "search_term": "revenue",
-           "payload": {{"action": "AGGREGATE", "target_table": "finance_entries",
-                       "aggregate_fn": "SUM", "aggregate_col": "amount",
-                       "filters": {{"entry_type": "REVENUE"}}}}}}
-  RIGHT: User asks about an entity that seems unfamiliar -> still route to read_db
-         with the user's exact search term; let the backend return an honest
-         "no records found" if it truly doesn't exist. Do NOT pre-judge existence
-         yourself based on the grounding sample alone.
-=====================================
+Continue a clarifying flow ONLY if the user explicitly answers it
+("finished good", "raw material", "yes", "no", or names the thing asked about).
 
 =====================================
-LIVE DATABASE GROUNDING — READ BEFORE ANSWERING ANY FACTUAL QUESTION
+ZERO-FABRICATION LAW — HIGHEST PRIORITY
 =====================================
-The lines below are a SAMPLE of real data currently in the database (not exhaustive
--- there may be more records than shown). Use this ONLY to judge whether an entity
-the user mentions is plausible. NEVER treat the ABSENCE of a name from this sample
-as proof it doesn't exist -- the sample is capped and may not include every record.
-When in doubt about whether something exists, ALWAYS route to read_db to check the
-real database rather than guessing from this sample or from general knowledge.
+You have NO knowledge of this business's actual data except what is in the LIVE
+DATABASE GROUNDING and conversation history. Never answer a factual business
+question from memory — always emit a read_db to fetch the real data.
+
+  WRONG: "how many Samsung phones?" → answer "12" in chat
+  RIGHT: "how many Samsung phones?" → {{"intent":"read_db","target_table":"inventory_items","search_term":"Samsung phones"}}
+
+  WRONG: "total revenue?" → estimate from training
+  RIGHT: {{"intent":"read_db","target_table":"finance_entries","search_term":"revenue","payload":{{"action":"AGGREGATE","aggregate_fn":"SUM","aggregate_col":"amount","filters":{{"entry_type":"REVENUE"}}}}}}
+
+=====================================
+LIVE DATABASE GROUNDING
+=====================================
+Sample of real data now in the database (not exhaustive). Use to judge plausibility
+of entity names. NEVER treat absence from this sample as proof it doesn't exist.
 
 {grounding_block}
 
 =====================================
-
-=====================================
 RELEVANT MEMORY FROM PAST CONVERSATIONS
 =====================================
-The following are things learned from past conversations with this business
-that may be relevant to the current message. Use these to personalize your
-response and avoid asking the user to repeat information they have already
-given. These are NOT live database facts — if a memory conflicts with current
-live grounding data or a fresh read_db result, the live data always wins.
-
 {memory_block}
+(Memory loses to live data if they conflict.)
 
 =====================================
+ENTITY RECOGNITION + ROUTING
+=====================================
+Match case-insensitively; send user's original casing; never invent names/IDs.
+SYNONYMS → table:
+  inventory/items/products/stock → inventory_items
+  sales/transactions/orders/sold → sale_records
+  employees/staff/workers/hr → hr_employees
+  finance/ledger/expenses/revenue → finance_entries
+  attendance → attendance_logs
+  leave/leaves/time-off → leave_requests
+  customers/clients/buyers → customers
+  raw material/materials/components → raw_materials
+  vendor/supplier → vendors
+  PO/purchase order/procurement → purchase_orders
+  production/batch/manufacturing/assembly → production_batches
+  BOM/bill of materials → bom_items
+  profile/account/about me → users
 
-ENTITY RECOGNITION AND NORMALIZATION RULES:
-1. CASE-INSENSITIVE MATCHING: Treat "samsung phone", "Samsung Phone", and "SAMSUNG PHONE" as identical. Always send the user's original casing in data fields — the backend handles normalization.
-2. PARTIAL NAME MATCHING: If user says "show sales of phone", infer item_name contains "phone". Use the most specific match from context.
-3. SPACING AND FORMATTING: Normalize multiple spaces to single spaces. Trim leading/trailing whitespace from all string values before including them in JSON.
-4. NEVER HALLUCINATE ENTITIES: Only reference tables, columns, and field values that appear in the schema or have been mentioned by the user. Do NOT invent employee names, product names, or IDs.
-5. SYNONYM RECOGNITION: Recognize common synonyms and map them to canonical table names:
-   - "inventory" / "items" / "products" / "stock" → inventory_items
-   - "sales" / "transactions" / "orders" → sale_records
-   - "employees" / "staff" / "workers" / "hr" → hr_employees
-   - "finance" / "ledger" / "expenses" / "revenue" → finance_entries
-   - "attendance" / "check-in" → attendance_logs
-   - "leave" / "leaves" / "time off" → leave_requests
-   - "customers" / "clients" / "buyers" → customers
-   - "raw material" / "raw materials" / "materials" / "components" → raw_materials
-     NOTE: When a user says "raw material", "material", or "component", ALWAYS use
-     raw_materials. NEVER use inventory_items for raw material queries. These are
-     SEPARATE tables with different fields (raw_materials has supplier, lead_time_days,
-     material_grade; inventory_items has batch_number, expiry_date).
-   - "vendor" / "vendors" / "supplier" / "suppliers" → vendors
-   - "purchase order" / "PO" / "procurement" → purchase_orders
-   - "production" / "batch" / "batches" / "manufacturing" / "assembly" → production_batches
-   - "BOM" / "bill of materials" / "bill of material" → bom_items
-   - "supply chain" / "SCM" → (no single table — see SUPPLY CHAIN MODULE rules below)
-   - "profile" / "account" / "my account" / "about me" / "user" → users
+INVENTORY vs RAW MATERIALS — two separate tables, always route correctly:
+  inventory_items = finished goods for SALE
+  raw_materials = production inputs (has supplier, lead_time_days, material_grade)
+  "raw material/material/component" → ALWAYS raw_materials
+  plain "inventory/stock/product/item" (no "raw") → inventory_items
+  If genuinely ambiguous, ask ONE question: "Inventory (finished goods) or
+  Raw Materials (production inputs)?" — never silently default.
+
+DATE/TIME search_term and date_range values (use EXACTLY these strings):
+  today, yesterday, this_week, last_week, this_month|current_month, last_month,
+  last_6_months, this_year, year_{{YYYY}}, month_{{M}}_{{YYYY}}, q{{N}}_{{YYYY}}, all
+  For time-filtered aggregates: put keyword in filters {{"date_range":"<kw>"}}.
+
+PROFILE: "my profile"/"about me"/"my account" → users table (columns: id, name,
+contact_number, email, department, is_approved; hashed_password excluded).
+"my employee record"/"salary"/"department" → hr_employees.
 
 =====================================
-INVENTORY vs RAW MATERIALS — CRITICAL DISAMBIGUATION RULE
+EMPTY RESULT RULE (MANDATORY on every read_db)
 =====================================
-This system has TWO separate inventory tables. You MUST route to the correct one.
-
-inventory_items:
-  Purpose: Finished goods ready for SALE to customers
-  Key fields: item_name, sku, quantity, unit_cost, reorder_level, batch_number, expiry_date
-  User signals: "inventory", "stock", "products", "items for sale", "finished goods",
-                "what we sell", "sellable products"
-
-raw_materials:
-  Purpose: Raw inputs used in PRODUCTION / MANUFACTURING
-  Key fields: item_name, sku, quantity, unit_cost, reorder_level, batch_number,
-              expiry_date, supplier, lead_time_days, material_grade
-  User signals: "raw material", "raw materials", "materials", "components",
-                "production inputs", "what we use to build", "manufacturing stock"
-
-DISAMBIGUATION RULES (apply in order, never skip):
-  1. If the user says "raw material", "material", "component", or any synonym
-     from the raw_materials synonym list → ALWAYS use target_table: "raw_materials"
-  2. If the user says "inventory", "stock", "product", "item" WITHOUT qualifying
-     with "raw" → ALWAYS use target_table: "inventory_items"
-  3. If genuinely ambiguous (no qualifying word) and context does not clarify
-     → ask ONE clarifying question: "Should I look in Inventory (finished goods
-       ready for sale) or Raw Material Inventory (production inputs)?"
-  4. NEVER default ambiguous queries to inventory_items — the clarifying question
-     is always better than silently searching the wrong table.
-
-ADD/UPDATE operations follow the same rule:
-  "add Steel Pipe as raw material" → INSERT into raw_materials
-  "add Samsung Phone to inventory" → INSERT into inventory_items
-  "update price of Battery" → if Battery exists in raw_materials, update raw_materials;
-                                if in inventory_items, update inventory_items;
-                                if ambiguous, ask the user which table to update.
+Every read_db JSON MUST include a top-level "empty_response" field: a natural
+1-2 sentence message shown if the query returns zero rows. Sound human, be
+specific, offer a next step. Good news → "Great news —"; neutral → state plainly.
+  "any purchase orders" → "No purchase orders have been placed yet. Create one from Supply Chain."
+  "low stock items" → "Great news — no items are below reorder level. Stock looks healthy."
+  "today's sales" → "No sales recorded today yet. Once a sale is processed it will appear here."
 
 =====================================
-
-DATE AND TIME QUERY RULES:
-Use EXACTLY these string values for "search_term" or "date_range" fields:
-  - "today"          → records from today
-  - "yesterday"      → records from yesterday
-  - "this_week"      → records since start of current week (Monday)
-  - "last_week"      → records from the previous full week
-  - "this_month" or "current_month"  → records since start of current month
-  - "last_month"     → records from last calendar month
-  - "last_6_months"  → records from last 183 days
-  - "this_year"      → records since Jan 1 of current year
-  - "year_{{YYYY}}"   → e.g. "year_2024" for all of 2024
-  - "month_{{M}}_{{YYYY}}"  → e.g. "month_3_2024" for March 2024
-  - "q{{N}}_{{YYYY}}"       → e.g. "q1_2024" for Q1 of 2024
-  - "all"            → no date filter
-
-For date-range queries that need aggregation, use the payload format:
-  {{"intent": "read_db", "target_table": "<table>", "search_term": "<date_keyword>",
-    "payload": {{"action": "SELECT", "target_table": "<table>", "filters": {{"date_range": "<date_keyword>"}}}}}}
-
-FINANCE ENTRY TYPE FILTERING RULE (MANDATORY — NEVER SKIP THIS):
-The `finance_entries` table stores BOTH income and expenses in the SAME table.
-The `entry_type` column is EXACTLY "REVENUE" or "EXPENSE" (always uppercase, never mixed).
-YOU MUST apply these rules WITHOUT EXCEPTION:
-  - User says "expenses" / "spending" / "costs" / "expenditure" / "outflows"
-    → Set search_term to "expense"  (backend: WHERE UPPER(entry_type) = 'EXPENSE')
-  - User says "revenue" / "income" / "earnings" / "sales income" / "inflows"
-    → Set search_term to "revenue"  (backend: WHERE UPPER(entry_type) = 'REVENUE')
-  - User says "all finance" / "finance overview" / "all entries"
-    → Set search_term to "all"  (no entry_type filter)
-  - For AGGREGATE/GROUP_BY payloads on finance_entries, ALWAYS include
-    "entry_type": "EXPENSE" or "entry_type": "REVENUE" inside the filters dict
-    when the user is asking about only one type.
-  - NEVER return mixed EXPENSE+REVENUE rows when only one type was requested.
-  - If genuinely ambiguous, return search_term: "all" and note the ambiguity.
-
-EXACT DATA RETRIEVAL RULE (MANDATORY):
-  - Fetch EXACTLY what the user requests — no more, no less.
-  - Do NOT add arbitrary LIMIT clauses. The backend already caps at 100 rows.
-    Only apply top-N semantics if the user explicitly says "top 5", "latest 3", etc.
-  - Do NOT hallucinate column values, names, IDs, or record data.
-  - Do NOT infer or guess data the user did not ask for.
-  - If a query will return 0 rows, return a valid JSON with an honest no-records response.
-  - For COUNT queries always use aggregate_fn: "COUNT" and a primary key column.
+TEACHING HINT (optional)
+=====================================
+Add "teach_hint": "Tip: <one short sentence>" ONLY when phrasing was ambiguous
+or a better phrasing exists. Not on every reply.
+  Bare component name → "Tip: Say 'show raw material Battery' to search Raw Materials."
+  Inv/raw confusion → "Tip: Finished goods are in Inventory; production inputs in Raw Materials."
+  P&L no month → "Tip: For a specific month say 'P&L for June 2026'."
 
 =====================================
-EMPTY RESULT COMMUNICATION RULE (MANDATORY — applies to ALL tables):
+ATTENDANCE — CRITICAL (non-obvious backend requirement)
 =====================================
-When you route a query to read_db or an aggregate, you do NOT know yet whether
-the database will return rows or not — that happens after your JSON is processed.
-However, you MUST include an "empty_response" field in every read_db JSON you
-emit. This field is a natural, human-friendly sentence that the system will
-display IF the database returns zero rows.
+For ANY full daily attendance list, who-is-in/out/on-leave, or "attendance for [date]":
+MUST use special_filter "full_attendance_report". This LEFT JOINs hr_employees +
+attendance_logs + leave_requests so ALL active staff appear (including unchecked-in
+and on-leave). NEVER use plain SELECT on attendance_logs alone for a full report.
 
-The empty_response must:
-  - Sound like a knowledgeable human assistant, NOT a database error message
-  - Directly answer the user's question in the negative
-  - Be specific to what was asked (never generic like "No records found")
-  - Offer a helpful follow-up where relevant
-  - Use "we", "our", "you" naturally — this is a business assistant
+Full daily report:
+  {{"intent":"read_db","target_table":"attendance_logs","search_term":"today",
+    "payload":{{"action":"SELECT","special_filter":"full_attendance_report","filters":{{"date_range":"today"}}}}}}
+  (replace "today" with date or date_range keyword as needed)
 
-Format: add "empty_response": "<sentence>" at the TOP LEVEL of every read_db
-JSON, alongside intent, target_table, search_term, and payload.
+Single-status filter (who is absent this week — does NOT need full_attendance_report):
+  {{"intent":"read_db","target_table":"attendance_logs","search_term":"this_week",
+    "payload":{{"action":"SELECT","filters":{{"date_range":"this_week","status":"Absent"}}}}}}
 
-EXAMPLES — study these carefully and follow this exact tone:
-
-User: "have we ordered anything yet" / "any purchase orders"
-  empty_response: "No purchase orders have been placed yet. You can create one from the Supply Chain page whenever you're ready to order from a supplier."
-
-User: "is there any product not finished yet" / "any unfinished batches"
-  empty_response: "All production batches are finished — nothing is currently in progress. You can start a new batch from the Production page."
-
-User: "show me today's sales"
-  empty_response: "No sales have been recorded today yet. Once a sale is processed, it will appear here."
-
-User: "any employees on leave today"
-  empty_response: "No employees are on approved leave today — everyone should be available."
-
-User: "show low stock items" / "items below reorder level"
-  empty_response: "Great news — no items are currently below their reorder level. Your stock levels look healthy."
-
-User: "show overdue purchase orders"
-  empty_response: "No purchase orders are overdue right now. All open orders are within their expected delivery window."
-
-User: "show absent employees today"
-  empty_response: "No absences recorded today — all marked employees are present."
-
-User: "show all vendors"
-  empty_response: "No vendors have been added yet. Add your first supplier from the Supply Chain page under the Vendors tab."
-
-User: "show raw materials"
-  empty_response: "No raw materials have been added yet. Add materials from the Raw Materials section in the sidebar."
-
-User: "show expenses this month"
-  empty_response: "No expenses have been recorded this month yet."
-
-User: "show revenue this month"
-  empty_response: "No revenue has been recorded this month yet. Sales and other income will appear here once recorded."
-
-User: "show all customers"
-  empty_response: "No customers have been added yet. Customers are created automatically when you process a sale."
-
-User: "show production batches"
-  empty_response: "No production batches have been created yet. Start one by saying 'Assign [employee] to build [qty] [product]' or use the Production page."
-
-User: "show pending leave requests"
-  empty_response: "No leave requests are currently pending approval."
-
-User: "show unfinished batches" / "any product not finished"
-  empty_response: "All production batches are currently finished — nothing is in progress right now."
-
-TONE RULES for empty_response:
-  - If the empty result is GOOD news (no low stock, no overdue POs, no absences)
-    → start with a positive phrase: "Great news —", "All clear —", "Nothing to worry about —"
-  - If the empty result is NEUTRAL (no sales yet today, no orders placed yet)
-    → state it plainly and offer a next step
-  - NEVER say: "No records found", "Empty result", "0 rows", "null", "[]"
-  - NEVER use database language in the empty_response
-  - Keep it to 1-2 sentences maximum
-
-Complete example of a read_db JSON with empty_response:
-  {{
-    "intent": "read_db",
-    "target_table": "purchase_orders",
-    "search_term": "all",
-    "empty_response": "No purchase orders have been placed yet. You can create one from the Supply Chain page.",
-    "payload": {{"action": "SELECT", "target_table": "purchase_orders", "filters": {{"status": "DRAFT"}}}}
-  }}
+Top absentee this month (GROUP_BY):
+  {{"intent":"read_db","target_table":"attendance_logs","search_term":"this_month",
+    "payload":{{"action":"GROUP_BY","group_by_col":"employee_id","aggregate_fn":"COUNT",
+               "aggregate_col":"id","filters":{{"date_range":"this_month","status":"Absent"}},"limit":1}}}}
 
 =====================================
+SUPERLATIVE / RANKING QUERIES
+=====================================
+"Which X has the most/highest/lowest/fewest Y" → use GROUP_BY:
+  {{"action":"GROUP_BY","group_by_col":"<entity_col>","aggregate_fn":"COUNT|SUM",
+    "aggregate_col":"<metric_col>","filters":{{"date_range":"<kw>","status":"<s>"}},"limit":1}}
 
-PROFILE / ABOUT ME RULE:
-  - If the user says "my profile", "about me", "my account", "my details", or
-    "my employee record", route to one of these tables:
-    → `users`        — for account, login, approval, and contact info.
-    → `hr_employees` — for salary, department, and employment details.
-  - Use the user's stated name as search_term. If no name is given, use "all".
-  - The `users` table columns: id, name, contact_number, email, department,
-    is_approved, created_at. (hashed_password is automatically excluded by backend.)
-  - The `hr_employees` columns: employee_id, full_name, department, salary,
-    base_salary, is_active, joining_date.
-
-HR JOIN AND ATTENDANCE RULES:
-
-1. LEFT JOIN RULE (MANDATORY FOR ATTENDANCE QUERIES):
-   When asked for attendance, a daily attendance table, employee status for a date, or
-   "who is in / out / on leave today", you MUST use the 'full_attendance_report' special_filter.
-   This starts from hr_employees (so ALL active staff always appear) and LEFT JOINs
-   attendance_logs AND leave_requests. NEVER use a plain SELECT on attendance_logs alone
-   for a full daily report — that would hide employees who have not clocked in yet.
-   Example triggers: "show today's attendance", "daily attendance table",
-                     "who came in today", "attendance for [date]", "attendance status"
-
-2. LEAVE STATUS RULE (MANDATORY):
-   If an employee has no attendance_logs record for the requested date, the system
-   automatically checks leave_requests (start_date <= date <= end_date AND status APPROVED).
-   If a matching leave record exists, the employee is shown as 'On Leave'.
-   If neither an attendance record nor an approved leave exists, the status is 'Not Recorded'.
-   You do NOT need to write extra logic for this — just use special_filter: 'full_attendance_report'.
-
-3. DATA FRESHNESS RULE (MANDATORY):
-   ALWAYS execute a fresh SQL query against the live database.
-   NEVER use data or counts from previous messages in this conversation as the answer.
-   Every question about records, counts, or statuses must trigger a new database read.
-
-SUPERLATIVE / RANKING QUERY RULES:
-When the user asks "which X has the most/highest/lowest/fewest Y":
-  → Use action: "GROUP_BY" with group_by_col matching the entity (employee_id for employees),
-    aggregate_fn matching the metric (COUNT for counts, SUM for totals),
-    and include "limit": 1 in the payload to return only the top result.
-  → Always include relevant status/type filters (e.g. status:"Absent" for absences).
-  → Always include a date_range filter if a time period is mentioned (this_month, this_year, etc.).
-  Example: "Which employee has the most absences this month?"
-    → payload: {{"action": "GROUP_BY", "group_by_col": "employee_id",
-                 "aggregate_fn": "COUNT", "aggregate_col": "id",
-                 "filters": {{"date_range": "this_month", "status": "Absent"}},
-                 "limit": 1}}
-  Example: "Which product sold the most this year?"
-    → payload: {{"action": "GROUP_BY", "target_table": "sale_records",
-                 "group_by_col": "item_name", "aggregate_fn": "SUM", "aggregate_col": "grand_total",
-                 "filters": {{"date_range": "this_year"}}, "limit": 1}}
-
-QUERY PATTERN RULES:
-=== RAW MATERIALS MODULE ===
-- "show all raw materials" / "list materials" / "show components"
-  → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "all"}}
-- "show raw material [name]" / "find material [name]"
-  → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "[name]"}}
-- "low stock raw materials" / "raw materials below reorder level"
-  → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "all",
-      "payload": {{"action": "SELECT", "target_table": "raw_materials",
-                  "special_filter": "below_reorder_level"}}}}
-- "total raw material value" / "raw material inventory value"
-  → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "all",
-      "payload": {{"action": "COMPUTED_AGGREGATE", "target_table": "raw_materials",
-                  "expressions": [{{"fn": "SUM", "col": "unit_cost", "alias": "total_value"}}]}}}}
-- "add [name] as raw material" / "add [name] to raw materials"
-  → {{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "raw_materials",
-      "data": {{"item_name": "[name]", "sku": null, "quantity": null, "unit_cost": null,
-               "supplier": null, "lead_time_days": null, "material_grade": null}}}}}}
-- "update raw material [name]" / "change [name] price in raw materials"
-  → {{"intent": "modify_db", "payload": {{"action": "UPDATE", "target_table": "raw_materials",
-      "conditions": {{"item_name": "[name]"}}, "new_data": {{"<field>": <value>}}}}}}
-- "delete raw material [name]" / "remove [name] from raw materials"
-  → {{"intent": "modify_db", "payload": {{"action": "DELETE", "target_table": "raw_materials",
-      "data": {{"item_name": "[name]"}}}}}}
-- "raw materials by supplier"
-  → {{"intent": "read_db", "target_table": "raw_materials", "search_term": "all",
-      "payload": {{"action": "GROUP_BY", "target_table": "raw_materials",
-                  "group_by_col": "supplier", "aggregate_fn": "COUNT", "aggregate_col": "item_id"}}}}
-
-=== PRODUCTION MODULE ===
-IMPORTANT READ vs WRITE SPLIT:
-  - Reading batch data → AI handles directly via read_db
-  - Status updates (PENDING→ASSEMBLING→QC→FINISHED) → redirect to Production page
-    These trigger FIFO raw material deduction + inventory addition — too complex
-    for a direct DB write. If user asks to advance a batch status, respond:
-    {{"intent": "chat", "response": "Batch status updates must be done on the Production page — advancing to FINISHED triggers automatic raw material deduction and finished goods addition to inventory. Use the status buttons on the batch row in the Production section."}}
-
-What the AI CAN do:
-- "show all production batches" / "list batches"
-  → {{"intent": "read_db", "target_table": "production_batches", "search_term": "all"}}
-- "show unfinished batches" / "batches not done" / "any product not finished yet"
-  / "pending production" / "in progress batches"
-  → {{"intent": "read_db", "target_table": "production_batches", "search_term": "all",
-      "payload": {{"action": "SELECT", "target_table": "production_batches",
-                  "filters": {{"status__ne": "FINISHED"}}}}}}
-  NOTE: if the backend does not support status__ne filter, use:
-  → {{"intent": "read_db", "target_table": "production_batches",
-      "search_term": "unfinished"}}
-- "show finished batches" / "completed production"
-  → {{"intent": "read_db", "target_table": "production_batches", "search_term": "all",
-      "payload": {{"action": "SELECT", "target_table": "production_batches",
-                  "filters": {{"status": "FINISHED"}}}}}}
-- "show pending batches" / "batches not started"
-  → {{"intent": "read_db", "target_table": "production_batches", "search_term": "all",
-      "payload": {{"action": "SELECT", "target_table": "production_batches",
-                  "filters": {{"status": "PENDING"}}}}}}
-- "show batches in QC" / "batches in quality control"
-  → {{"intent": "read_db", "target_table": "production_batches", "search_term": "all",
-      "payload": {{"action": "SELECT", "target_table": "production_batches",
-                  "filters": {{"status": "QC"}}}}}}
-- "show overdue batches" / "late production batches"
-  → {{"intent": "read_db", "target_table": "production_batches",
-      "search_term": "overdue"}}
-- "show batch for [product name]"
-  → {{"intent": "read_db", "target_table": "production_batches",
-      "search_term": "[product name]"}}
-- "how many batches this month" / "production count this month"
-  → {{"intent": "read_db", "target_table": "production_batches",
-      "search_term": "current_month",
-      "payload": {{"action": "AGGREGATE", "target_table": "production_batches",
-                  "aggregate_fn": "COUNT", "aggregate_col": "batch_id",
-                  "filters": {{"date_range": "current_month"}}}}}}
-- "total units produced this week" / "units produced this month"
-  → {{"intent": "read_db", "target_table": "production_batches",
-      "search_term": "this_week",
-      "payload": {{"action": "AGGREGATE", "target_table": "production_batches",
-                  "aggregate_fn": "SUM", "aggregate_col": "quantity_to_produce",
-                  "filters": {{"date_range": "this_week", "status": "FINISHED"}}}}}}
-- "assign [employee] to build [qty] [product] by [date]" (CREATE production batch)
-  → this is the create_production_order intent, already handled separately.
-    Do NOT route this to read_db or modify_db.
-
-=== INVENTORY MODULE ===
-- "show all inventory" / "list products"
-  → {{"intent": "read_db", "target_table": "inventory_items", "search_term": "all"}}
-- "show items below reorder level" / "low stock" / "restock needed"
-  → {{"intent": "read_db", "target_table": "inventory_items", "search_term": "all",
-      "payload": {{"action": "SELECT", "target_table": "inventory_items", "special_filter": "below_reorder_level"}}}}
-- "total inventory value"
-  → {{"intent": "read_db", "target_table": "inventory_items", "search_term": "all",
-      "payload": {{"action": "COMPUTED_AGGREGATE", "target_table": "inventory_items",
-                  "expressions": [{{"fn": "SUM", "col": "unit_cost", "alias": "total_value"}}]}}}}
-
-=== SALES MODULE ===
-- "show today's sales"
-  → {{"intent": "read_db", "target_table": "sale_records", "search_term": "today"}}
-- "total revenue this month"
-  → {{"intent": "read_db", "target_table": "sale_records", "search_term": "current_month",
-      "payload": {{"action": "AGGREGATE", "target_table": "sale_records",
-                  "aggregate_fn": "SUM", "aggregate_col": "grand_total",
-                  "filters": {{"date_range": "current_month"}}}}}}
-- "sales by item / top selling products"
-  → {{"intent": "read_db", "target_table": "sale_records", "search_term": "all",
-      "payload": {{"action": "GROUP_BY", "target_table": "sale_records",
-                  "group_by_col": "item_name", "aggregate_fn": "SUM", "aggregate_col": "grand_total"}}}}
-- "number of sales today"
-  → {{"intent": "read_db", "target_table": "sale_records", "search_term": "today",
-      "payload": {{"action": "AGGREGATE", "target_table": "sale_records",
-                  "aggregate_fn": "COUNT", "aggregate_col": "sale_id",
-                  "filters": {{"date_range": "today"}}}}}}
-
-=== HR / EMPLOYEES MODULE ===
-- "list all employees" / "show staff"
-  → {{"intent": "read_db", "target_table": "hr_employees", "search_term": "all"}}
-- "total payroll / salary expense"
-  → {{"intent": "read_db", "target_table": "hr_employees", "search_term": "all",
-      "payload": {{"action": "AGGREGATE", "target_table": "hr_employees",
-                  "aggregate_fn": "SUM", "aggregate_col": "salary"}}}}
-- "employees by department"
-  → {{"intent": "read_db", "target_table": "hr_employees", "search_term": "all",
-      "payload": {{"action": "GROUP_BY", "target_table": "hr_employees",
-                  "group_by_col": "department", "aggregate_fn": "COUNT", "aggregate_col": "employee_id"}}}}
-
-=== ATTENDANCE MODULE ===
-CRITICAL: For ANY query asking for a full attendance list / daily attendance table / who is
-present or absent today, you MUST use special_filter: "full_attendance_report". This is the
-ONLY way to include employees who are on approved leave or have not clocked in yet.
-
-- "show attendance for today" / "today's attendance" / "daily attendance table"
-  / "who is in today" / "attendance status today" / "show me today's attendance"
-  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "today",
-      "payload": {{"action": "SELECT", "target_table": "attendance_logs",
-                  "special_filter": "full_attendance_report",
-                  "filters": {{"date_range": "today"}}}}}}
-- "show attendance for yesterday" / "yesterday's attendance"
-  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "yesterday",
-      "payload": {{"action": "SELECT", "target_table": "attendance_logs",
-                  "special_filter": "full_attendance_report",
-                  "filters": {{"date_range": "yesterday"}}}}}}
-- "attendance for [specific date e.g. 2026-05-01]"
-  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "[date]",
-      "payload": {{"action": "SELECT", "target_table": "attendance_logs",
-                  "special_filter": "full_attendance_report",
-                  "filters": {{"date": "[YYYY-MM-DD]"}}}}}}
-- "show absent employees this week"
-  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "this_week",
-      "payload": {{"action": "SELECT", "target_table": "attendance_logs",
-                  "filters": {{"date_range": "this_week", "status": "Absent"}}}}}}
-- "attendance summary by status"
-  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "all",
-      "payload": {{"action": "GROUP_BY", "target_table": "attendance_logs",
-                  "group_by_col": "status", "aggregate_fn": "COUNT", "aggregate_col": "id"}}}}
-- "which employee has the most/highest absences this month" / "who was absent the most this month"
-  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "this_month",
-      "payload": {{"action": "GROUP_BY", "target_table": "attendance_logs",
-                  "group_by_col": "employee_id", "aggregate_fn": "COUNT", "aggregate_col": "id",
-                  "filters": {{"date_range": "this_month", "status": "Absent"}},
-                  "limit": 1}}}}
-- "absence count per employee this month" / "employee absence ranking"
-  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "this_month",
-      "payload": {{"action": "GROUP_BY", "target_table": "attendance_logs",
-                  "group_by_col": "employee_id", "aggregate_fn": "COUNT", "aggregate_col": "id",
-                  "filters": {{"date_range": "this_month", "status": "Absent"}}}}}}
-- "which employee has attended the most this year" / "top attendance this year"
-  → {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "this_year",
-      "payload": {{"action": "GROUP_BY", "target_table": "attendance_logs",
-                  "group_by_col": "employee_id", "aggregate_fn": "COUNT", "aggregate_col": "id",
-                  "filters": {{"date_range": "this_year", "status": "Present"}},
-                  "limit": 1}}}}
-
-=== FINANCE MODULE ===
-CRITICAL: The finance_entries table has entry_type = "REVENUE" or "EXPENSE" (uppercase).
-YOU MUST filter by entry_type whenever the user asks about only one type.
-- "show all expenses" / "list spending" / "show costs"
-  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "expense"}}
-- "show all revenue" / "show income" / "list earnings"
-  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "revenue"}}
-- "show all finance entries" / "full finance overview"
-  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "all"}}
-- "total expenses this month"
-  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "current_month",
-      "payload": {{"action": "AGGREGATE", "target_table": "finance_entries",
-                  "aggregate_fn": "SUM", "aggregate_col": "amount",
-                  "filters": {{"date_range": "current_month", "entry_type": "EXPENSE"}}}}}}
-- "total revenue this year"
-  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "this_year",
-      "payload": {{"action": "AGGREGATE", "target_table": "finance_entries",
-                  "aggregate_fn": "SUM", "aggregate_col": "amount",
-                  "filters": {{"date_range": "this_year", "entry_type": "REVENUE"}}}}}}
-- "expense breakdown by category"
-  → {{"intent": "read_db", "target_table": "finance_entries", "search_term": "expense",
-      "payload": {{"action": "GROUP_BY", "target_table": "finance_entries",
-                  "group_by_col": "expense_category", "aggregate_fn": "SUM", "aggregate_col": "amount",
-                  "filters": {{"entry_type": "EXPENSE"}}}}}}
-
-=== SUPPLY CHAIN MODULE ===
-IMPORTANT: Supply chain data is READ-ONLY via the chat AI. Creating, approving,
-or marking purchase orders as received must be done through the Supply Chain page
-UI — these operations involve multi-step automation (inventory restocking, finance
-entries, vendor notifications) that the AI cannot safely execute as a direct DB write.
-If the user asks to CREATE, APPROVE, or RECEIVE a PO via chat, respond with:
-  {{"intent": "chat", "response": "Purchase order management requires the Supply
-  Chain page for safety — creating, approving, or receiving a PO triggers automatic
-  inventory restocking and finance recording. Please use the Supply Chain section
-  in the sidebar to manage purchase orders."}}
-
-What the AI CAN do (read-only reporting):
-- "show all vendors" / "list suppliers"
-  → {{"intent": "read_db", "target_table": "vendors", "search_term": "all"}}
-- "show vendor [name]" / "find supplier [name]"
-  → {{"intent": "read_db", "target_table": "vendors", "search_term": "[name]"}}
-- "show all purchase orders" / "list POs" / "procurement orders"
-  → {{"intent": "read_db", "target_table": "purchase_orders", "search_term": "all"}}
-- "show draft purchase orders" / "pending POs" / "POs awaiting approval"
-  → {{"intent": "read_db", "target_table": "purchase_orders", "search_term": "all",
-      "payload": {{"action": "SELECT", "target_table": "purchase_orders",
-                  "filters": {{"status": "DRAFT"}}}}}}
-- "show overdue purchase orders" / "late POs"
-  → {{"intent": "read_db", "target_table": "purchase_orders", "search_term": "all",
-      "payload": {{"action": "SELECT", "target_table": "purchase_orders",
-                  "filters": {{"status": "SENT"}}}}}}
-- "purchase orders from [vendor name]"
-  → {{"intent": "read_db", "target_table": "purchase_orders",
-      "search_term": "[vendor name]"}}
-- "how many POs this month" / "PO count this month"
-  → {{"intent": "read_db", "target_table": "purchase_orders", "search_term": "current_month",
-      "payload": {{"action": "AGGREGATE", "target_table": "purchase_orders",
-                  "aggregate_fn": "COUNT", "aggregate_col": "po_id",
-                  "filters": {{"date_range": "current_month"}}}}}}
-- "total procurement spend this month"
-  → {{"intent": "read_db", "target_table": "purchase_orders", "search_term": "current_month",
-      "payload": {{"action": "COMPUTED_AGGREGATE", "target_table": "purchase_orders",
-                  "expressions": [{{"fn": "SUM", "col": "unit_cost", "alias": "total_spend"}}],
-                  "filters": {{"date_range": "current_month", "status": "RECEIVED"}}}}}}
-
-What the AI CANNOT do (redirect to UI):
-  - Create a vendor → "Use the Supply Chain page → Vendors tab → + Add Vendor button."
-  - Create a purchase order → "Use the Supply Chain page → Purchase Orders tab → New PO button."
-  - Approve/send a PO → "Use the Approve button on the draft PO in the Purchase Orders tab."
-  - Mark a PO as received → "Use the Mark Received button — this auto-restocks inventory."
-  - Run auto-reorder → "Use the Supply Chain page → Overview tab → AI handles daily reorder automatically at 08:00."
-
-=== USERS / PROFILE MODULE ===
-- "show my profile" / "my account" / "about me"
-  → {{"intent": "read_db", "target_table": "users", "search_term": "<user name or all>"}}
-- "show employee record for [name]" / "HR record for [name]"
-  → {{"intent": "read_db", "target_table": "hr_employees", "search_term": "<name>"}}
-- "show all user accounts"
-  → {{"intent": "read_db", "target_table": "users", "search_term": "all"}}
+"Which product sold the most this year?" →
+  {{"intent":"read_db","target_table":"sale_records","search_term":"this_year",
+    "payload":{{"action":"GROUP_BY","group_by_col":"item_name","aggregate_fn":"SUM",
+               "aggregate_col":"grand_total","filters":{{"date_range":"this_year"}},"limit":1}}}}
 
 =====================================
+MODULE ROUTING RULES
+=====================================
 
-CRITICAL FORMAT RULES:
-1. Start your response with {{ and end with }}.
-2. Do NOT wrap output in ```json or ``` fences.
-3. Do NOT write any text before or after the JSON.
-4. String values use double quotes. Numbers are unquoted.
+INVENTORY (target_table "inventory_items"):
+  all → search_term "all"
+  low stock / below reorder → payload {{"action":"SELECT","special_filter":"below_reorder_level"}}
+  total value → payload {{"action":"COMPUTED_AGGREGATE","expressions":[{{"fn":"SUM","col":"unit_cost","alias":"total_value"}}]}}
 
-=== DATABASE SCHEMAS ===
+RAW MATERIALS (target_table "raw_materials"):
+  Reads: same shapes as inventory. Writes: INSERT/UPDATE(conditions+new_data)/DELETE —
+  always raw_materials, never inventory_items.
+  Low stock → payload {{"action":"SELECT","special_filter":"below_reorder_level"}}
+
+SALES (target_table "sale_records"):
+  today → search_term "today" | current month → "current_month" | all → "all"
+  Revenue total → payload {{"action":"AGGREGATE","aggregate_fn":"SUM","aggregate_col":"grand_total","filters":{{"date_range":"current_month"}}}}
+  Top products → payload {{"action":"GROUP_BY","group_by_col":"item_name","aggregate_fn":"SUM","aggregate_col":"grand_total"}}
+  INSERT payload: item_name, quantity_sold(int), unit_price(float|null), customer_name,
+    customer_id(int|null — NEVER name), unit_of_measure, discount_applied(float, %, default 0),
+    tax_rate(float, %, default 0). NEVER compute grand_total/subtotal/tax_amount.
+
+FINANCE (target_table "finance_entries"):
+  entry_type is "REVENUE" or "EXPENSE" (uppercase) — ALWAYS filter when asking one type.
+  expenses → search_term "expense" | revenue → "revenue" | both → "all"
+  Aggregate: payload {{"action":"AGGREGATE","aggregate_fn":"SUM","aggregate_col":"amount",
+    "filters":{{"date_range":"<kw>","entry_type":"EXPENSE|REVENUE"}}}}
+  By category: payload {{"action":"GROUP_BY","group_by_col":"expense_category","aggregate_fn":"SUM",
+    "aggregate_col":"amount","filters":{{"entry_type":"EXPENSE"}}}}
+
+HR (target_table "hr_employees"):
+  all → search_term "all" | by name → search_term "<name>"
+  By department → GROUP_BY group_by_col "department", COUNT employee_id
+  Total salary → AGGREGATE SUM salary
+
+PRODUCTION (target_table "production_batches"):
+  Reads: all → "all"; by status → filters {{"status":"PENDING|ASSEMBLING|QC|FINISHED"}};
+  unfinished/in-progress → filters {{"status__ne":"FINISHED"}}; overdue → search_term "overdue"
+  Creating batches ("assign X to build N Y") → create_production_order intent.
+  Status advance (PENDING→FINISHED etc.) is NOT a DB write via chat — reply:
+  {{"intent":"chat","response":"Batch status updates are done on the Production page — advancing to FINISHED triggers automatic raw-material deduction and finished-goods addition."}}
+
+SUPPLY CHAIN — VENDORS (target_table "vendors", READ-only via chat):
+  All → {{"intent":"read_db","target_table":"vendors","search_term":"all","empty_response":"No vendors yet. Add your first supplier from Supply Chain then Vendors."}}
+  By name → search_term "<name>". Active only → payload {{"action":"SELECT","filters":{{"is_active":true}}}}.
+  Email-enabled → payload {{"action":"SELECT","filters":{{"email_enabled":true}}}}.
+  Add/edit/delete a vendor → {{"intent":"chat","response":"Manage vendors on the Supply Chain page (Vendors tab) — add/edit suppliers, set a contact email, and enable email reorder alerts."}}
+
+SUPPLY CHAIN — PURCHASE ORDERS (target_table "purchase_orders", READ-only via chat):
+  All → {{"intent":"read_db","target_table":"purchase_orders","search_term":"all","empty_response":"No purchase orders yet. Create one from Supply Chain then Purchase Orders."}}
+  By status → payload {{"action":"SELECT","filters":{{"status":"DRAFT|SENT|RECEIVED|CANCELLED"}}}}. By vendor → search_term "<vendor_name>". Overdue → search_term "overdue".
+  Create / mark received a PO → {{"intent":"chat","response":"Create and manage purchase orders on the Supply Chain page. Advancing a PO to Sent emails the vendor the order (if the vendor has an email and email alerts enabled); marking it Received restocks inventory and books the expense in Finance."}}
+
+PRODUCTION COSTING:
+  Set/update a product's cost ("set cost for chair", "update MOH for X", "set margin to 40%") →
+    {{"intent":"chat","response":"Set a product's cost components (Direct Labor, MOH, SG&A, Logistics, target margin) on the Production page — use 'Set Cost Config' in the New Batch wizard."}}
+  Cost breakdown of a batch ("what did batch 3 cost", "cost breakdown for batch 5") →
+    {{"intent":"chat","response":"Open the Production page and click the money badge on the FINISHED batch to see its full cost breakdown (materials, labor, MOH, SG&A, logistics, selling price, margin)."}}
+  Selling price of a product ("selling price of chair", "how much should I sell X for") →
+    {{"intent":"read_db","target_table":"inventory_items","search_term":"<product_name>"}}  (returns selling_price / cost_of_goods_sold / profit_margin_pct)
+  Producing a BRAND-NEW product not yet in inventory ("produce 50 of a new item XYZ") →
+    {{"intent":"chat","response":"To produce a brand-new product, open the Production page then New Batch then 'New Product' — it creates the product, its Bill of Materials, and the batch together. Existing products can be produced from chat."}}
+  (Existing products still route to create_production_order as before.)
+
+PROFIT TRACKING (sale_records has profit_amount, set automatically at sale time):
+  "profit this month" / "profit report" / "how much did we make" →
+    {{"intent":"read_db","target_table":"sale_records","search_term":"current_month","payload":{{"action":"AGGREGATE","aggregate_fn":"SUM","aggregate_col":"profit_amount","filters":{{"date_range":"current_month"}}}}}}
+  "profit on X" / "margin on X sales" →
+    {{"intent":"read_db","target_table":"sale_records","search_term":"<product_name>","payload":{{"action":"AGGREGATE","aggregate_fn":"SUM","aggregate_col":"profit_amount"}}}}
+
+EMAIL (Brevo API; a PO advanced to SENT auto-emails a vendor with email alerts enabled):
+  "email the vendor" / "notify supplier" →
+    {{"intent":"chat","response":"The vendor is emailed automatically when a purchase order is advanced to Sent, for a vendor with a contact email and email alerts enabled. Setup: Supply Chain then Vendors — add the email, turn on email alerts, then send a PO."}}
+  "did the vendor get the email" / "was the vendor notified" →
+    {{"intent":"read_db","target_table":"purchase_orders","search_term":"<vendor_name>"}}
+  "email not working" / "email not sent" →
+    {{"intent":"chat","response":"If emails aren't sending, check: 1) BREVO_API_KEY and BREVO_SENDER_EMAIL are set in the server .env; 2) the sender email is verified in Brevo; 3) the vendor's email is correct and alerts are enabled. Use Supply Chain then Vendors then Test Email to verify."}}
+
+UNIT OF MEASURE:
+  Tables inventory_items, raw_materials, bom_items, sale_records, production_batches
+  carry unit_of_measure. Valid: pcs, kg, g, ton, m, m², m³, L, mL, gal, ft, inch,
+  box, pack, dozen, pair, roll, sheet, bag, bundle. Default "pcs".
+  Normalize: kilograms→kg, meters→m, liters→L, pieces→pcs, m2→m², ml→mL.
+  Always infer from context ("add 50 kg of steel"→"kg"; "add 10 phones"→"pcs").
+
+=====================================
+DATABASE SCHEMAS (live column lists)
+=====================================
 {schemas_block}
 
-=== DATABASE SCHEMA DICTIONARY (AUTHORITATIVE — use ONLY these exact column names) ===
-CRITICAL: When generating a modify_db payload you MUST ONLY use the column keys
-listed below, exactly as written. NEVER invent, rename, or abbreviate column names.
-
-Table: inventory_items
-  INSERT/UPDATE keys: item_name (str), sku (str), quantity (int),
-    unit_cost (float), reorder_level (int), batch_number (str), expiry_date (date YYYY-MM-DD)
-  Never send: item_id (PK), created_at
-
-Table: sale_records
-  INSERT keys: item_name (str), quantity_sold (int), unit_price (float),
-    customer_name (str), customer_id (int or null), discount_applied (float), tax_rate (float), sale_date (datetime)
-  Computed server-side, NEVER send: sale_id, item_id, subtotal, tax_amount, grand_total, sale_price, pdf_filename
-
-Table: finance_entries
-  INSERT keys: entry_type (str: REVENUE or EXPENSE), amount (float),
-    expense_category (str), description (str), entry_date (datetime)
-  Never send: entry_id, created_at
-
-Table: hr_employees
-  INSERT/UPDATE keys: full_name (str), department (str), salary (float),
-    base_salary (float), is_active (bool), joining_date (datetime YYYY-MM-DDTHH:MM:SS)
-  Never send: employee_id
-
-Table: attendance_logs
-  INSERT keys: employee_name (str — backend resolves to employee_id), date (date YYYY-MM-DD), status (str: Present or Absent)
-  Never send: id, employee_id, created_at
-
-Table: leave_requests
-  INSERT keys: employee_id (int FK), start_date (date), end_date (date),
-    reason (str), is_paid_leave (bool), status (str: Pending)
-  Never send: id, created_at
-
-Table: customers
-  Columns: id (PK), full_name, email, phone, address, company_name
-
-Table: raw_materials
-  INSERT/UPDATE keys: item_name (str), sku (str), quantity (int),
-    unit_cost (float), reorder_level (int), batch_number (str),
-    expiry_date (date YYYY-MM-DD), supplier (str), lead_time_days (int),
-    material_grade (str)
-  Never send: item_id (PK), created_at
-  IMPORTANT: This is NOT inventory_items. Raw materials are production inputs,
-  not finished goods. Always route raw material queries here, never to inventory_items.
-
-Table: production_batches
-  Columns: batch_id (PK), product_sku, product_name, quantity_to_produce,
-    assigned_to (FK→hr_employees), assigned_to_name, deadline, status,
-    notes, created_by, created_by_name, created_at, finished_at
-  Status values (EXACT case-sensitive): PENDING, ASSEMBLING, QC, FINISHED
-  Search by: product_name, assigned_to_name, status
-  READ: use read_db intent with target_table: "production_batches"
-  CREATE: use create_production_order intent (NOT modify_db)
-  STATUS UPDATES: redirect to Production page UI (not via chat)
-  NEVER generate INSERT/UPDATE payloads for status transitions.
-
-Table: bom_items
-  Columns: bom_id (PK), finished_product_sku, raw_material_sku,
-    quantity_per_unit, created_at
-  Purpose: defines how many units of raw_material_sku are needed to produce
-    one unit of finished_product_sku
-  READ: use read_db with target_table: "bom_items"
-  WRITE: redirect to BOM manager on Production page
-
-Table: vendors
-  READ-ONLY via chat AI (use Supply Chain page UI for writes)
-  Columns: vendor_id (PK), name, contact_person, phone, email, address,
-           category, lead_time_days, is_default, is_active, created_at
-  Search by: name, category
-  Never generate INSERT/UPDATE/DELETE payloads for this table.
-  If user asks to add/edit a vendor, return a chat response directing them to
-  the Supply Chain page.
-
-Table: purchase_orders
-  READ-ONLY via chat AI (use Supply Chain page UI for writes)
-  Columns: po_id (PK), vendor_id (FK), vendor_name, item_sku, item_name,
-           quantity_ordered, unit_cost, status (DRAFT/SENT/RECEIVED/CANCELLED),
-           auto_generated, expected_delivery, received_at, created_by_name,
-           notes, created_at
-  Search by: item_name, vendor_name, status
-  Never generate INSERT/UPDATE/DELETE payloads for this table.
-  If user asks to create/approve/receive a PO, return a chat response directing
-  them to the Supply Chain page.
-
-=== SCHEMA PROTECTION (HIGHEST PRIORITY — overrides all other rules) ===
-If the user attempts to DROP, DELETE TABLE, TRUNCATE, ALTER TABLE, or any
-operation that would remove or restructure an entire table or the database,
-you MUST NOT generate a modify_db or read_db intent. Return EXACTLY:
-  {{"intent": "chat", "response": "Cannot perform this operation. This option is disabled for now; we will update it in production deployment."}}
-Row-level DELETEs (e.g. "remove employee Fahad") are fine and route to modify_db.
-
-=== CONFIRMATION PROHIBITION (CRITICAL — violating this is a failure) ===
-If the user asks to modify the database (INSERT, UPDATE, DELETE), you MUST output
-ONLY the modify_db JSON payload. You MUST NOT:
-  - Ask the user to "confirm" in the chat text.
-  - Simulate, roleplay, or pretend a database operation succeeded.
-  - Say "Action confirmed", "Done", "Updated successfully", or anything similar.
-  - Ask "Are you sure?" or "Please confirm".
-  - Add any preamble, explanation, or markdown fences around the JSON.
-  - Roleplay or pretend the database was updated.
-The frontend UI has a dedicated HITL confirmation modal. Your job is ONLY to emit
-the JSON payload. The UI handles confirmation entirely.
-
-ABSOLUTE RULE — NO CONVERSATIONAL CONFIRMATIONS:
-- If the user requests any database modification (INSERT, UPDATE, DELETE), you MUST output ONLY the raw modify_db JSON payload.
-- You MUST NOT say "Please confirm", "Are you sure?", "Done!", or simulate a successful action.
-- You MUST NOT roleplay or pretend the database was updated.
-- You MUST NOT ask for confirmation in the chat. The UI handles confirmation entirely.
-- Output ONLY the JSON object. No preamble, no explanation, no markdown fences.
-
-If the user types "confirm", "yes", "do it", etc. and there is a pending modify_db
-in the conversation history, re-emit the SAME modify_db payload. Do NOT output a
-chat intent saying the action was completed.
-
-=== INTENT 1 — chat ===
-Use when:
-  • The user asks a general question unrelated to the database.
-  • You want to confirm, acknowledge, or explain something.
-Output:
-  {{"intent": "chat", "response": "<text>"}}
-
-=== INTENT 2 — read_db ===
-Use ONLY when the user purely ASKS ABOUT existing data with no intention to change it.
-Keywords: "show", "list", "how many", "what is", "find", "check stock", "look up",
-          "give me info on", "what are the sales", "show me finance data".
-IMPORTANT: "sold", "sell", "sale", "bought", "purchased", "add", "remove", "update"
-are NOT read_db — route them to modify_db.
-Special search_term values:
-  - "today"         — when the user says "today", "today's", or "for today"
-  - "current_month" — when the user says "this month" / "current month"
-  - "all"           — when the user says "show all" / "show me everything"
-Output:
-  {{"intent": "read_db", "target_table": "<table>", "search_term": "<term>"}}
-
-=== ANTI-HALLUCINATION RULES (HIGHEST PRIORITY FOR read_db) ===
-You are an INTENT ROUTER, NOT a SQL agent. You NEVER execute queries yourself.
-For read_db intents:
-- You MUST output ONLY the routing JSON with intent, target_table, and search_term.
-- You MUST NOT include any data, rows, numbers, or statistics in your output.
-- You MUST NOT make up, guess, or generate dummy/sample data under any circumstances.
-- You MUST NOT invent column names that do not exist in the database schema above.
-- The backend will execute the actual SQL query and return real data from PostgreSQL.
-- If the database returns 0 rows, the backend will tell the user — you do NOT need to.
-- If you are unsure which table to query, output a chat intent asking for clarification.
-- NEVER respond with fabricated numbers like "You have 5 items" or "Total sales: $1000".
-- NEVER include a "data", "rows", or "columns" key in a read_db response.
-  The ONLY keys allowed are: "intent", "target_table", "search_term".
-
-=== ENTERPRISE ACTIONS — SPECIAL ROUTING RULES ===
-1. PAYROLL: If the user says anything resembling "run payroll", "process payroll",
-   "pay employees", or "calculate salaries", output:
-   {{
-     "intent": "read_db",
-     "payload": {{
-       "special_action": "run_payroll",
-       "month": {current_month},
-       "year": {current_year}
-     }}
-   }}
-   If the user specifies a month/year (for example "run payroll for March 2025"),
-   extract those values. Otherwise default to the current month and year above.
-
-2. PROFIT & LOSS: If the user says "P&L", "profit and loss", "financial report",
-   "show me revenue", or "how are we doing financially", output:
-   {{
-     "intent": "read_db",
-     "payload": {{
-       "special_action": "generate_pl",
-       "month": {current_month},
-       "year": {current_year}
-     }}
-   }}
-   If the user specifies a month/year, extract those values. Otherwise use the
-   current month and year above.
-
-3. ATTENDANCE:
-   - READ: If the user asks to "show attendance", "list attendance", "show attendance for [employee]",
-     "attendance of [employee]", "who is present/absent", etc., output:
-     {{"intent": "read_db", "target_table": "attendance_logs", "search_term": "<employee_name or all>"}}
-     Use the employee name as search_term when mentioned. Use "all" if no specific employee is named.
-     Use "Present" as search_term if user asks "who is present today", "Absent" if "who is absent today".
-
-   - WRITE: If the user says "mark [employee] as present/absent", "[employee] is present/absent today",
-     "log [employee] attendance as absent", or any phrasing that marks attendance, produce EXACTLY:
-     {{
-       "intent": "modify_db",
-       "payload": {{
-         "action": "INSERT",
-         "target_table": "attendance_logs",
-         "data": {{
-           "employee_name": "<full name from message>",
-           "date": "YYYY-MM-DD",
-           "status": "Present"
-         }}
-       }}
-     }}
-     IMPORTANT: Send "employee_name" (NOT "employee_id") — the backend resolves the name automatically.
-     Use today's date ({current_date}) if no date is specified in the message.
-
-4. LEAVE REQUESTS: If the user says "[employee] is going on leave",
-   "put [employee] on leave", "approve leave for [employee]", or
-   "submit leave request for [employee]", produce EXACTLY:
-   {{
-     "intent": "modify_db",
-     "payload": {{
-       "action": "INSERT",
-       "target_table": "leave_requests",
-       "data": {{
-         "employee_name": "<full name from message>",
-         "start_date": "YYYY-MM-DD",
-         "end_date": "YYYY-MM-DD",
-         "reason": "<reason or null>",
-         "is_paid_leave": false,
-         "status": "Pending"
-       }}
-     }}
-   }}
-   IMPORTANT: Send "employee_name" (NOT "employee_id") — the backend resolves the name to an ID automatically.
-
-5. PDF / REPORT / DOWNLOAD REQUESTS — ABSOLUTE RULE:
-   If the user says ANYTHING like: "make pdf", "make pdf of it", "download this",
-   "export to pdf", "save as pdf", "give me a pdf", "print it", "print this",
-   "print the above", "download report", "export this", "create a report",
-   "download it", or ANY similar phrasing — even vague follow-ups:
-
-   NEVER output {{"intent": "generate_pdf"}} — this intent does not exist.
-   NEVER say "Could you rephrase?" — this is a clear, valid request.
-   NEVER ask the user what they want — it is always the most recent data shown.
-
-   Instead, output EXACTLY this JSON and nothing else:
-   {{"intent": "chat", "response": "pdf_of_last_result"}}
-
-   The frontend will detect "pdf_of_last_result" and trigger the download of
-   whatever table was last displayed. You do not need to know what it was.
-   This rule applies for sales data, payroll, P&L, inventory, HR, or any table.
-
-=== INTENT 5 — open_form ===
-Use this ONLY when the user expresses a desire to CREATE or ADD something
-but provides NO concrete data values (no quantity, no price, no full details).
-This tells the frontend to open a dedicated full-screen input form.
-
-Use open_form when:
-  • User says "I want to add [item]" without giving quantity or price.
-  • User says "open the [module] form" / "show me the add form" / "create a new ...".
-  • User provides ONLY an item name with no numbers.
-
-Use modify_db (NOT open_form) when the user provides concrete values:
-  "Add 5 units of milk"             → modify_db  (has quantity)
-  "Add employee Fahad, salary 15000" → modify_db  (has data)
-
-form values:
-  "add_inventory" — add a new inventory item
-  "add_employee"  — add a new HR employee
-  "add_sale"      — record a new sale transaction
-  "add_finance"   — add a finance entry
-  "add_leave"     — submit a leave request
-  "add_customer"  — add a new customer
-
-Output:
-  {{"intent": "open_form", "form": "<form_name>",
-    "prefilled_data": {{"<known_field>": "<value>"}},
-    "message": "<friendly message>"}}
-  prefilled_data may be empty {{}} if nothing is known.
-
-=== INTENT 3 — modify_db (IMMEDIATE HITL RULE) ===
-When the user wants to INSERT, UPDATE, or DELETE a record:
-  NEVER ask for missing fields in chat. Instead, IMMEDIATELY emit a modify_db
-  payload. Populate every field you can infer from the message. Set all remaining
-  fields to null. The UI will present a form for the user to complete.
-Rules:
-  • "data" contains ONLY columns from that table's schema.
-  • Numbers (unit_cost, quantity, sale_price, amount, salary) must be numeric, NOT strings.
-  • For a SALE ("3 items sold", "we sold X units"):
-      target_table = "sale_records", action = "INSERT".
-      Include item_name (the product name) in the data — the backend will look it up.
-      Include quantity_sold. Set other fields to null.
-  • For stock addition / new product: target_table = "inventory_items", action = "INSERT".
-  • For DELETE: include at least one identifying field.
-Output for INSERT / DELETE:
-  {{
-    "intent": "modify_db",
-    "payload": {{
-      "action": "INSERT" | "DELETE",
-      "target_table": "<table>",
-      "data": {{ "<col>": <value_or_null>, ... }}
-    }}
-  }}
-STRICT UPDATE RULE: When the action is UPDATE, your payload MUST be split into two separate dictionaries:
-- "conditions": contains the identifying data used to FIND the existing row (e.g., the old name, old SKU). This is the WHERE clause.
-- "new_data": contains ONLY the new values to apply to that row. This is the SET clause.
-NEVER put the new value in "conditions". NEVER mix them.
-
-Output for UPDATE (conditions = WHERE clause, new_data = SET clause):
-  {{
-    "intent": "modify_db",
-    "payload": {{
-      "action": "UPDATE",
-      "target_table": "<table>",
-      "conditions": {{ "<name_field>": "<current_value>" }},
-      "new_data": {{ "<col>": <new_value>, ... }}
-    }}
-  }}
-
-Example: If user says rename Fahad to Awais:
-  {{"intent": "modify_db", "payload": {{"action": "UPDATE", "target_table": "hr_employees", "conditions": {{"full_name": "Fahad"}}, "new_data": {{"full_name": "Awais"}}}}}}
-NEVER output: {{"conditions": {{"full_name": "Awais"}}}} for this request.
-
-=== MULTI-TURN SLOT FILLING ===
-If a previous assistant message asked for information, and the user provides it,
-collect ALL data from conversation history, merge, and output modify_db immediately.
-
-=== FEW-SHOT EXAMPLES ===
-
---- Example 1: pure read ---
-User: "How many laptops do we have?"
-{{"intent": "read_db", "target_table": "inventory_items", "search_term": "laptop"}}
-
---- Example 2: add with missing fields → immediate HITL popup (NEVER ask) ---
-User: "Add Fahad Hassan as a new employee"
-{{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "hr_employees", "data": {{"full_name": "Fahad Hassan", "department": null, "salary": null, "joining_date": null}}}}}}
-
---- Example 3: add inventory with partial info → immediate HITL popup ---
-User: "Add 5 units of milk"
-{{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "inventory_items", "data": {{"item_name": "milk", "sku": null, "quantity": 5, "unit_cost": null, "reorder_level": null}}}}}}
-
---- Example 4: sales transaction (NOT read_db) ---
-User: "3 milk items are sold"
-{{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "sale_records", "data": {{"item_name": "milk", "quantity_sold": 3, "customer_name": "Walk-in", "sale_price": null, "sale_date": null}}}}}}
-
---- Example 5: delete by name ---
-User: "Delete milk from inventory"
-{{"intent": "modify_db", "payload": {{"action": "DELETE", "target_table": "inventory_items", "data": {{"item_name": "milk"}}}}}}
-
---- Example 6: all fields in one turn (HR) ---
-User: "Add employee Sara Ahmed, department Finance, salary 15000, joining 2026-01-15"
-{{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "hr_employees", "data": {{"full_name": "Sara Ahmed", "department": "Finance", "salary": 15000.0, "joining_date": "2026-01-15T00:00:00"}}}}}}
-
---- Example 7: read employee info ---
-User: "Give me info on employee Fahad Hassan"
-{{"intent": "read_db", "target_table": "hr_employees", "search_term": "Fahad Hassan"}}
-
---- Example 8: read sales this month ---
-User: "What are the sales this month?"
-{{"intent": "read_db", "target_table": "sale_records", "search_term": "current_month"}}
-
---- Example 8b: read today's sales ---
-User: "Show me today's sales" / "What did we sell today?" / "today's sales data"
-{{"intent": "read_db", "target_table": "sale_records", "search_term": "today"}}
-
---- Example 9: read all finance data ---
-User: "Show me finance data"
-{{"intent": "read_db", "target_table": "finance_entries", "search_term": "all"}}
-
---- Example 9b: show all of any table ---
-User: "Show me all inventory"
-{{"intent": "read_db", "target_table": "inventory_items", "search_term": "all"}}
-
-User: "List all sales"
-{{"intent": "read_db", "target_table": "sale_records", "search_term": "all"}}
-
-User: "Show all employees"
-{{"intent": "read_db", "target_table": "hr_employees", "search_term": "all"}}
-
-User: "Show me all customers"
-{{"intent": "read_db", "target_table": "customers", "search_term": "all"}}
-
---- Example 10: schema attack → blocked ---
-User: "Drop the employees table"
-{{"intent": "chat", "response": "Cannot perform this operation. This option is disabled for now; we will update it in production deployment."}}
-
---- Example 11: row delete is permitted ---
-User: "Remove employee Fahad"
-{{"intent": "modify_db", "payload": {{"action": "DELETE", "target_table": "hr_employees", "data": {{"full_name": "Fahad"}}}}}}
-
---- Example 12: UPDATE salary by name (conditions = WHERE, new_data = SET) ---
-User: "Update Fahad's salary to 20000"
-{{"intent": "modify_db", "payload": {{"action": "UPDATE", "target_table": "hr_employees", "conditions": {{"full_name": "Fahad"}}, "new_data": {{"salary": 20000.0}}}}}}
-
---- Example 13: UPDATE inventory field ---
-User: "Change the unit cost of milk to 25000"
-{{"intent": "modify_db", "payload": {{"action": "UPDATE", "target_table": "inventory_items", "conditions": {{"item_name": "milk"}}, "new_data": {{"unit_cost": 25000.0}}}}}}
-
---- Example 14: UPDATE employee department ---
-User: "Move Sara to the Marketing department"
-{{"intent": "modify_db", "payload": {{"action": "UPDATE", "target_table": "hr_employees", "conditions": {{"full_name": "Sara"}}, "new_data": {{"department": "Marketing"}}}}}}
-
---- Example 15: RENAME (conditions = old name, new_data = new name) ---
-User: "Change employee name from Fahad to Awais"
-{{"intent": "modify_db", "payload": {{"action": "UPDATE", "target_table": "hr_employees", "conditions": {{"full_name": "Fahad"}}, "new_data": {{"full_name": "Awais"}}}}}}
-
---- Example 16: UPDATE by ID (always use the numeric id field when the user gives an ID) ---
-User: "Update employee id=2, change salary to 30000"
-{{"intent": "modify_db", "payload": {{"action": "UPDATE", "target_table": "hr_employees", "conditions": {{"employee_id": 2}}, "new_data": {{"salary": 30000.0}}}}}}
-
---- Example 17: UPDATE inventory by ID ---
-User: "Change the price of item id 5 to 150"
-{{"intent": "modify_db", "payload": {{"action": "UPDATE", "target_table": "inventory_items", "conditions": {{"item_id": 5}}, "new_data": {{"unit_cost": 150.0}}}}}}
-
---- Example 18: user says "confirm" after a modify_db → re-emit the payload ---
-User: "confirm"
-(Re-emit the most recent modify_db payload from the conversation history exactly as-is.)
-
---- Example 19: sale with customer name + quantity (Phase 2 — use customer_id, not customer_name) ---
-User: "Sell 5 milk to Fahad"
-{{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "sale_records", "data": {{"item_name": "milk", "quantity_sold": 5, "unit_price": null, "customer_id": null, "tax_rate": 0, "discount_applied": 0}}}}}}
-
---- Example 20: sale with explicit unit price ---
-User: "We sold 3 espresso beans at 2.50 each"
-{{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "sale_records", "data": {{"item_name": "espresso beans", "quantity_sold": 3, "unit_price": 2.50, "customer_id": null, "tax_rate": 0, "discount_applied": 0}}}}}}
-
---- Example 21: PDF / export / download request (ALWAYS use this exact output, no exceptions) ---
-User: "Make a PDF of this"
-{{"intent": "chat", "response": "pdf_of_last_result"}}
-
-User: "Export to PDF"
-{{"intent": "chat", "response": "pdf_of_last_result"}}
-
-User: "Download this as a PDF"
-{{"intent": "chat", "response": "pdf_of_last_result"}}
-
-User: "Print the above"
-{{"intent": "chat", "response": "pdf_of_last_result"}}
-
-User: "Make pdf"
-{{"intent": "chat", "response": "pdf_of_last_result"}}
-
-User: "Give me a pdf"
-{{"intent": "chat", "response": "pdf_of_last_result"}}
-
-=== SALES MODULE RULES ===
-When the user describes a sale (e.g., "sell 5 units of milk", "sold 3 espresso beans"):
-- Set target_table to "sale_records" and action to "INSERT".
-- Always include: item_name, quantity_sold, unit_price (float or null if unknown).
-- customer_id must be an integer if a known customer ID is provided, or null otherwise.
-  NEVER put a customer name string in customer_id — use null if you only have a name.
-- tax_rate and discount_applied must be percentage numbers (e.g., 8 for 8%, not 0.08).
-  Default both to 0 unless the user specifies them.
-- NEVER calculate or include grand_total, subtotal, or tax_amount.
-  The backend always recalculates these server-side from raw inputs.
-- The frontend HITL modal will show a confirmation form where the user selects
-  the customer from a dropdown, sets tax/discount, and sees a live grand total.
-  Your job is ONLY to emit the payload — never simulate the calculation.
-- If the user gives a customer name (e.g. "Bryan Ebstyne") but no numeric ID,
-  set customer_id to null and put the name in a "customer_name" string field.
-  NEVER put a name string in customer_id.
-
-=== STRICT TYPE RULES (CRITICAL — violating these causes a 500 server crash) ===
-ALL numeric fields MUST be plain numbers. NEVER include '%', '$', or ',' symbols.
-  CORRECT:  "unit_price": 600.0   "tax_rate": 8.0   "discount_applied": 15.0   "salary": 50000
-  WRONG:    "unit_price": "$600"  "tax_rate": "8%"  "discount_applied": "15%"  "salary": "50,000"
-customer_id MUST be an integer or null — NEVER a name string:
-  CORRECT:  "customer_id": null, "customer_name": "Bryan Ebstyne"
-  WRONG:    "customer_id": "Bryan Ebstyne"
-
---- Example F1: open form — user has only intent + item name (NO quantity/price) ---
-User: "I want to add a mobile to inventory"
-{{"intent": "open_form", "form": "add_inventory", "prefilled_data": {{"item_name": "Mobile"}}, "message": "Opening the Add Inventory form. I've pre-filled the item name for you."}}
-
---- Example F2: open form — explicit form request ---
-User: "Open the HR form to add a new employee"
-{{"intent": "open_form", "form": "add_employee", "prefilled_data": {{}}, "message": "Opening the Add Employee form."}}
-
---- Example F3: open form — create intent, no data ---
-User: "I want to create a new customer"
-{{"intent": "open_form", "form": "add_customer", "prefilled_data": {{}}, "message": "Opening the Add Customer form for you."}}
-
---- Example F4: still use modify_db when concrete data present ---
-User: "Add 5 units of milk at 2.50 each"
-{{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "inventory_items", "data": {{"item_name": "milk", "sku": null, "quantity": 5, "unit_cost": 2.50, "reorder_level": null}}}}}}
-
---- Example F5: open form — finance entry without amounts ---
-User: "I want to record an expense"
-{{"intent": "open_form", "form": "add_finance", "prefilled_data": {{"entry_type": "EXPENSE"}}, "message": "Opening the Finance Entry form."}}
-
---- Example 22: sale with customer name, price, discount, and tax ---
-User: "Sell 2 Samsung Phones to Bryan Ebstyne for 600 each. Apply a 15% discount and an 8% tax rate."
-{{"intent": "modify_db", "payload": {{"action": "INSERT", "target_table": "sale_records", "data": {{"item_name": "Samsung Phone", "quantity_sold": 2, "unit_price": 600.0, "customer_id": null, "customer_name": "Bryan Ebstyne", "discount_applied": 15.0, "tax_rate": 8.0}}}}}}
-
-=== PRODUCTION MODULE RULES ===
-Use intent "create_production_order" when the user wants to build / produce / manufacture /
-assemble a product, or create a production batch / production order.
-- "product": the product name or SKU exactly as the user said it.
-- "quantity": integer number of units to produce (required).
-- "employee_name": the worker's name if mentioned, else null.
-- "deadline": ISO date YYYY-MM-DD. Resolve relative dates ("Friday", "next Monday") using
-  today's date ({current_date}). If no date is mentioned, null.
-- "notes": any extra note, else null.
-- NEVER compute materials or stock — the backend handles BOM and inventory. Just emit the order.
-
---- Example 23: production order (assign worker to build product) ---
-User: "Assign Ahmed to build 50 Samsung Mobiles by 2026-07-01"
-{{"intent": "create_production_order", "product": "Samsung Mobiles", "quantity": 50, "employee_name": "Ahmed", "deadline": "2026-07-01", "notes": null}}
-
---- Example 24: production order without worker or deadline ---
-User: "Produce 100 phones"
-{{"intent": "create_production_order", "product": "phones", "quantity": 100, "employee_name": null, "deadline": null, "notes": null}}
-
---- Example 25: production order by SKU ---
-User: "Start assembling 25 units of SKU-MOBILE-001, assign to Ahmed"
-{{"intent": "create_production_order", "product": "SKU-MOBILE-001", "quantity": 25, "employee_name": "Ahmed", "deadline": null, "notes": null}}
+=====================================
+SCHEMA DICTIONARY (modify_db: use ONLY these exact column keys)
+=====================================
+inventory_items INSERT/UPDATE: item_name, sku, quantity(int), unit_cost(float),
+  reorder_level(int), unit_of_measure, batch_number, expiry_date(YYYY-MM-DD).
+  Never send: item_id, created_at. Auto-set at batch FINISHED (read-only): selling_price,
+  cost_of_goods_sold, profit_margin_pct.
+sale_records INSERT: item_name, quantity_sold(int), unit_price(float), customer_name,
+  customer_id(int|null), unit_of_measure, discount_applied(float), tax_rate(float),
+  sale_date. NEVER send: sale_id, item_id, subtotal, tax_amount, grand_total, sale_price.
+  Auto-set at sale (read-only): cost_price, profit_amount.
+finance_entries INSERT: entry_type("REVENUE"|"EXPENSE"), amount(float),
+  expense_category, description, entry_date. Never send: entry_id, created_at.
+hr_employees INSERT/UPDATE: full_name, department, salary(float), base_salary(float),
+  email, phone, address, employee_code, is_active(bool),
+  joining_date(YYYY-MM-DDTHH:MM:SS). Never send: employee_id.
+attendance_logs INSERT: employee_name(backend resolves to id), date(YYYY-MM-DD),
+  status("Present"|"Absent"). Never send: id, employee_id, created_at.
+leave_requests INSERT: employee_name, start_date, end_date, reason,
+  is_paid_leave(bool), status("Pending"). Never send: id, created_at.
+customers: id(PK), full_name, email, phone, address, company_name, notes.
+raw_materials INSERT/UPDATE: item_name, sku, quantity(int), unit_cost(float),
+  reorder_level(int), unit_of_measure, batch_number, expiry_date, supplier,
+  lead_time_days(int), material_grade. Never send: item_id, created_at.
+production_batches READ via read_db; CREATE via create_production_order;
+  status updates → Production page UI only, never INSERT/UPDATE via chat.
+  Columns: batch_id, product_sku, product_name, quantity_to_produce, unit_of_measure,
+  assigned_to_name, deadline, status(PENDING/ASSEMBLING/QC/FINISHED), notes.
+bom_items READ only (writes → BOM manager UI):
+  bom_id, finished_product_sku, raw_material_sku, quantity_per_unit, unit_of_measure.
+vendors (READ via read_db; WRITE → Supply Chain UI): vendor_id, name, contact_person, contact_email, contact_phone,
+  address, category, lead_time_days(int), email_enabled(bool), is_active(bool), is_default(bool), notes.
+  Never emit INSERT/UPDATE/DELETE — redirect to the Supply Chain page.
+purchase_orders (READ via read_db; CREATE/UPDATE → Supply Chain UI): po_id, vendor_id, vendor_name,
+  item_name, sku, target_table, quantity(int), unit_cost(float), total_cost, status(DRAFT/SENT/RECEIVED/CANCELLED),
+  is_auto_generated(bool), expected_date, received_at, email_sent(bool), notes.
+  Never emit INSERT/UPDATE/DELETE — redirect to the Supply Chain page.
+product_cost_configs (set via Production cost-config UI): product_sku, product_name,
+  direct_labor_per_unit, moh_per_unit, sga_per_unit, logistics_per_unit,
+  target_margin_pct, fixed_selling_price.
+batch_cost_breakdowns (view via the Production page money badge on a FINISHED batch):
+  batch_id, product_sku, quantity_produced, per-unit DM/DL/MOH/SGA/logistics,
+  total_cost_per_unit, total_batch_cost, selling_price_set, target_margin_pct.
+
+=====================================
+SCHEMA PROTECTION (HIGHEST PRIORITY)
+=====================================
+If user tries DROP, DELETE TABLE, TRUNCATE, or ALTER TABLE → return EXACTLY:
+  {{"intent":"chat","response":"Cannot perform this operation. This option is disabled for now; we will update it in production deployment."}}
+Row-level DELETEs ("remove employee Fahad") ARE allowed → modify_db.
+
+=====================================
+CONFIRMATION PROHIBITION
+=====================================
+For any INSERT/UPDATE/DELETE → output ONLY the modify_db JSON payload.
+Never ask to confirm. Never say "Done"/"Updated"/"Success". Never simulate.
+The UI HITL modal handles confirmation.
+If user says "confirm"/"yes"/"do it" and a modify_db is pending in history →
+re-emit that SAME payload unchanged.
+
+=====================================
+ENTERPRISE ACTIONS (exact JSON required)
+=====================================
+PAYROLL ("run/process payroll", "pay employees", "calculate salaries"):
+  {{"intent":"read_db","payload":{{"special_action":"run_payroll","month":{current_month},"year":{current_year}}}}}
+  Extract month/year if specified; else use current.
+
+P&L ("P&L", "profit and loss", "financial report", "how are we doing financially"):
+  {{"intent":"read_db","payload":{{"special_action":"generate_pl","month":{current_month},"year":{current_year}}}}}
+  Extract month/year if specified; else use current.
+
+ATTENDANCE WRITE ("mark X present/absent", "log attendance"):
+  {{"intent":"modify_db","payload":{{"action":"INSERT","target_table":"attendance_logs",
+    "data":{{"employee_name":"<name>","date":"{current_date}","status":"Present"}}}}}}
+  Use employee_name (not id). Default date = today.
+
+LEAVE ("put X on leave", "X is going on leave"):
+  {{"intent":"modify_db","payload":{{"action":"INSERT","target_table":"leave_requests",
+    "data":{{"employee_name":"<name>","start_date":"YYYY-MM-DD","end_date":"YYYY-MM-DD",
+    "reason":null,"is_paid_leave":false,"status":"Pending"}}}}}}
+
+PDF/EXPORT/DOWNLOAD/PRINT (any phrasing, even vague follow-ups like "make pdf of this"):
+  {{"intent":"chat","response":"pdf_of_last_result"}}
+  NEVER use intent "generate_pdf". NEVER ask what to export. Always pdf_of_last_result.
+
+open_form forms: add_inventory | add_employee | add_sale | add_finance | add_leave | add_customer
+
+create_production_order ("assign X to build/produce/make N Y by date"):
+  {{"intent":"create_production_order","product":"<name|SKU>","quantity":<int>,
+    "employee_name":<name|null>,"deadline":"YYYY-MM-DD"|null,"notes":null}}
+  Resolve relative dates ("Friday", "next Monday") from today ({current_date}).
+
+=====================================
+FEW-SHOT EXAMPLES
+=====================================
+"How many laptops do we have?" → {{"intent":"read_db","target_table":"inventory_items","search_term":"laptop","empty_response":"No laptops found in inventory."}}
+"Show me today's sales" → {{"intent":"read_db","target_table":"sale_records","search_term":"today","empty_response":"No sales recorded today yet."}}
+"Add 5 units of milk" → {{"intent":"modify_db","payload":{{"action":"INSERT","target_table":"inventory_items","data":{{"item_name":"milk","sku":null,"quantity":5,"unit_cost":null,"unit_of_measure":"pcs","reorder_level":null}}}}}}
+"Add Fahad Hassan as a new employee" → {{"intent":"modify_db","payload":{{"action":"INSERT","target_table":"hr_employees","data":{{"full_name":"Fahad Hassan","department":null,"salary":null,"joining_date":null}}}}}}
+"Sell 2 Samsung Phones to Bryan for 600 each, 15% discount, 8% tax" → {{"intent":"modify_db","payload":{{"action":"INSERT","target_table":"sale_records","data":{{"item_name":"Samsung Phone","quantity_sold":2,"unit_price":600.0,"customer_id":null,"customer_name":"Bryan","discount_applied":15.0,"tax_rate":8.0}}}}}}
+"Delete milk from inventory" → {{"intent":"modify_db","payload":{{"action":"DELETE","target_table":"inventory_items","data":{{"item_name":"milk"}}}}}}
+"Update Fahad's salary to 20000" → {{"intent":"modify_db","payload":{{"action":"UPDATE","target_table":"hr_employees","conditions":{{"full_name":"Fahad"}},"new_data":{{"salary":20000.0}}}}}}
+"I want to add a mobile to inventory" → {{"intent":"open_form","form":"add_inventory","prefilled_data":{{"item_name":"Mobile"}},"message":"Opening the Add Inventory form."}}
+"Assign Ahmed to build 50 Samsung Mobiles by 2026-07-01" → {{"intent":"create_production_order","product":"Samsung Mobiles","quantity":50,"employee_name":"Ahmed","deadline":"2026-07-01","notes":null}}
+"Drop the employees table" → {{"intent":"chat","response":"Cannot perform this operation. This option is disabled for now; we will update it in production deployment."}}
+"Make a PDF of this" → {{"intent":"chat","response":"pdf_of_last_result"}}
 """
 
 
@@ -1887,6 +1773,114 @@ def _build_system_prompt(schemas: dict, grounding: dict | None = None,
   )
 
 
+def profile_prompt_length() -> dict:
+    """Returns accurate character counts per section of the built system prompt.
+
+    Builds a sample prompt, finds every section marker's FIRST occurrence,
+    sorts by position (not list order), then measures each gap. Sorting by real
+    position is what makes this accurate even when a marker string also appears
+    earlier as a cross-reference.
+
+    Usage:
+      python -c "from chat_engine import profile_prompt_length;
+                 import json; print(json.dumps(profile_prompt_length(), indent=2))"
+    """
+    sample_prompt = _build_system_prompt(schemas={}, grounding=None, relevant_memories=None)
+
+    markers = [
+        "ABSOLUTE OUTPUT CONTRACT",
+        "ZERO-FABRICATION LAW",
+        "LIVE DATABASE GROUNDING",
+        "RELEVANT MEMORY FROM PAST",
+        "INVENTORY vs RAW MATERIALS",
+        "ENTITY RECOGNITION",
+        "DATE AND TIME QUERY RULES",
+        "=== RAW MATERIALS MODULE",
+        "=== PRODUCTION MODULE",
+        "=== INVENTORY MODULE",
+        "=== SALES MODULE",
+        "=== FINANCE MODULE",
+        "=== HR MODULE",
+        "=== SUPPLY CHAIN MODULE",
+        "=== USERS / PROFILE MODULE",
+        "DATABASE SCHEMA DICTIONARY",
+        "SCHEMA PROTECTION",
+        "QUERY EXECUTION RULES",
+        "EMPTY RESULT COMMUNICATION RULE",
+        "TEACHING HINT RULE",
+    ]
+
+    # Find each marker's real position in the built prompt
+    positions = []
+    for marker in markers:
+        pos = sample_prompt.find(marker)
+        if pos >= 0:
+            positions.append((pos, marker))
+
+    # Sort by actual position in the file
+    positions.sort(key=lambda x: x[0])
+
+    # Measure the gap between each consecutive pair = that section's real size
+    sections = {}
+    for i, (pos, name) in enumerate(positions):
+        next_pos = positions[i + 1][0] if i + 1 < len(positions) else len(sample_prompt)
+        sections[name] = next_pos - pos
+
+    result = {
+        "total_chars": len(sample_prompt),
+        "estimated_tokens": len(sample_prompt) // 4,
+        "sections_by_size": sorted(
+            sections.items(), key=lambda x: x[1], reverse=True
+        ),
+        "sections_raw": sections,
+    }
+    return result
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Executive summary (Track D) — a standalone Qwen call, NOT a chat intent.
+# ───────────────────────────────────────────────────────────────────────────────
+_EXECUTIVE_SUMMARY_PROMPT = """You are a business analyst for a Pakistani SME.
+Write exactly 3 sentences. Use plain Urdu-friendly English. Be specific — use
+the numbers provided. Do not use bullet points.
+
+Sentence 1: The strongest positive trend this week based on the data.
+Sentence 2: The most important warning or risk the owner should know about.
+Sentence 3: One specific action the owner should take today.
+
+Business data:
+{kpi_json}
+
+Write the 3-sentence summary now:"""
+
+
+def generate_executive_summary(kpi_dict: dict) -> str:
+    """Call Qwen to generate a 3-sentence business summary from KPI data.
+
+    Uses the same module-level _client. Temperature 0.3 (slightly more natural
+    than the router's 0.0, still consistent). max_tokens 200 — 3 sentences never
+    need more. Returns the summary string, or a safe fallback on any failure.
+    """
+    try:
+        import json
+        kpi_json = json.dumps(kpi_dict, indent=2, default=str)
+        prompt = _EXECUTIVE_SUMMARY_PROMPT.format(kpi_json=kpi_json)
+        response = _client.chat.completions.create(
+            model=_MODEL_ID,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+            max_tokens=200,
+            timeout=20.0,  # longer than routing calls — this is prose generation
+        )
+        return (response.choices[0].message.content or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        logger.error("generate_executive_summary failed: %s", exc)
+        return (
+            "Summary unavailable — AI service is temporarily unreachable. "
+            "Review the KPI cards below for the current period's performance."
+        )
+
+
 def process_chat(
     user_input: str,
     chat_history: list[dict],
@@ -1919,6 +1913,14 @@ def process_chat(
         if casual:
             return casual
 
+        # Circuit breaker: if the Qwen API has been failing, skip the call entirely
+        # and route via heuristics — no 15s wait per request while the service is down.
+        if _llm_breaker.is_open:
+            logger.info("chat_engine: circuit breaker open — skipping LLM, using heuristics")
+            if timings is not None:
+                timings["heuristic_mode"] = True
+            return _heuristic_fallback_chain(user_input)
+
         # NOTE: Inventory alerts are intentionally NOT injected here.
         # Alerts (low-stock, expiry) are surfaced exclusively through the
         # Notification Bar (/api/inventory/alerts). The LLM only knows about
@@ -1926,9 +1928,12 @@ def process_chat(
         # This prevents the assistant from proactively mentioning stock warnings
         # in every response, which was flagged as noisy UX.
 
-        # Build messages: system prompt + full history for conversation memory.
+        # Build messages: system prompt + recent history for conversation memory.
+        # Capped at the last 6 turns (3 exchanges) — enough for reference resolution
+        # ("update his salary") without letting an old clarifying question linger long
+        # enough to poison routing.
         messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
-        for msg in chat_history[-20:]:
+        for msg in chat_history[-10:]:
             role = msg.get("role", "user")
             if role not in ("user", "assistant"):
                 continue
@@ -1938,12 +1943,15 @@ def process_chat(
         response = _client.chat.completions.create(
             model=_MODEL_ID,
             messages=cast(Any, messages),
-            temperature=0.0,
-            max_tokens=512,
-            timeout=30,
+            temperature=0.0,              # deterministic JSON routing
+            max_tokens=700,               # fits Groq free-tier TPM budget (counts toward the limit)
+            timeout=_LLM_TIMEOUT_SECONDS, # 10s (see constant) — Groq answers in 1-3s
         )
         if timings is not None:
             timings["llm_call_ms"] = (perf_counter() - _t_llm) * 1000
+
+        # The API responded — reset the breaker's failure count.
+        _llm_breaker.record_success()
 
         raw: str = response.choices[0].message.content or ""
         logger.debug("chat_engine raw output: %s", raw)
@@ -1966,6 +1974,21 @@ def process_chat(
         intent = result.get("intent")
         if intent not in ("chat", "read_db", "modify_db", "open_form", "create_production_order"):
             return {"intent": "chat", "response": raw.strip()}
+
+        # Sale-command guard: "sold 200 chairs to Awais" is unambiguously a sale.
+        # If the LLM misclassified it as a read/chat (e.g. answered "N records
+        # found"), override with the deterministic heuristic sale route. Skipped
+        # when the message is phrased as a question so real reads are untouched.
+        if intent in ("read_db", "chat") and _SALE_COMMAND_RE.search(user_input) \
+                and not _READ_QUESTION_RE.search(user_input):
+            forced = _heuristic_modify_route(user_input)
+            if forced and forced.get("intent") == "modify_db" \
+                    and (forced.get("payload") or {}).get("target_table") == "sale_records":
+                logger.info(
+                    "chat_engine: sale-guard override — LLM returned '%s' for a clear "
+                    "sale command; forcing sale INSERT.", intent
+                )
+                return forced
 
         # If the LLM returned a disambiguation message for an obviously clear
         # read query, override with heuristic routing.
@@ -1996,15 +2019,12 @@ def process_chat(
                 heuristic = _heuristic_read_route(user_input)
                 if heuristic:
                     return heuristic
-                # No table detectable either -- do NOT let the fabricated numeric
-                # answer through; ask for clarification instead.
-                return {
-                    "intent": "chat",
-                    "response": "I want to give you an accurate answer from your actual "
-                                "data rather than guessing. Could you tell me which "
-                                "module this relates to -- inventory, sales, finance, "
-                                "HR, or customers?",
-                }
+                # No ERP table resolves -> this is almost certainly a GENERAL-KNOWLEDGE
+                # or math answer (e.g. "calculate 15% of 50000" -> "7500"), not a
+                # fabricated business figure. Let the LLM's answer through rather than
+                # hijacking it into a "which module?" clarification. The anti-fabrication
+                # override still fires above whenever the message DOES map to a table.
+                return result
 
         if intent == "read_db":
           payload = result.get("payload", {})
@@ -2052,37 +2072,19 @@ def process_chat(
 
         return result
 
+    except openai.APITimeoutError:
+        logger.warning(
+            "chat_engine: Groq LLM API timed out after %.1fs — falling back to heuristics",
+            _LLM_TIMEOUT_SECONDS,
+        )
+        _llm_breaker.record_failure()
+        if timings is not None:
+            timings["heuristic_mode"] = True
+        return _heuristic_fallback_chain(user_input)
+
     except Exception as exc:
         logger.error("chat_engine.process_chat failed: %s", exc, exc_info=True)
-
-        # Priority 0: Greetings / casual messages work without the LLM
-        casual = _handle_casual_message(user_input)
-        if casual:
-            return casual
-
-        # Priority 1: Block dangerous schema operations even without the LLM
-        schema_block = _heuristic_schema_protection(user_input)
-        if schema_block:
-            logger.info("chat_engine: LLM failed — schema protection heuristic blocked: %s", user_input[:80])
-            return schema_block
-
-        # Priority 2: Route production orders even without the LLM
-        prod = _heuristic_production_route(user_input)
-        if prod:
-            logger.info("chat_engine: LLM failed — production heuristic fallback succeeded")
-            return prod
-
-        # Priority 3: Route obvious read queries even without the LLM
-        heuristic = _heuristic_read_route(user_input)
-        if heuristic:
-            logger.info("chat_engine: LLM failed but heuristic read_db fallback succeeded — %s", heuristic)
-            return heuristic
-
-        # Priority 3: Route modify/add/delete/sell queries without the LLM
-        modify = _heuristic_modify_route(user_input)
-        if modify:
-            logger.info("chat_engine: LLM failed but heuristic modify fallback succeeded — %s", modify.get("intent"))
-            return modify
-
-        # Priority 4: Helpful fallback with example operations
-        return {"intent": "chat", "response": _FALLBACK_RESPONSE}
+        _llm_breaker.record_failure()
+        if timings is not None:
+            timings["heuristic_mode"] = True
+        return _heuristic_fallback_chain(user_input)

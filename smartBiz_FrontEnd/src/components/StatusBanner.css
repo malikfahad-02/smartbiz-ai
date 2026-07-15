@@ -1,0 +1,77 @@
+.status-banner {
+  max-height: 0;
+  overflow: hidden;
+  transition: max-height 0.25s ease;
+}
+.status-banner.open {
+  max-height: 160px;
+}
+
+.status-banner-inner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.status-banner-error {
+  background: rgba(240, 149, 149, 0.1);
+  border: 1px solid #F09595;
+  color: #f3c4c4;
+}
+.status-banner-warn {
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #f0d49a;
+}
+.status-banner-info {
+  background: rgba(83, 74, 183, 0.1);
+  border: 1px solid rgba(175, 169, 236, 0.3);
+  color: #AFA9EC;
+}
+
+.status-banner-text {
+  flex: 1;
+}
+
+.status-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.status-banner-action {
+  padding: 5px 12px;
+  border: 1px solid currentColor;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.status-banner-action:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.status-banner-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.status-banner-close:hover {
+  opacity: 1;
+}

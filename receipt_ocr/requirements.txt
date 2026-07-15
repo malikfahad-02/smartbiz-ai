@@ -1,42 +1,79 @@
-torch>=2.0.0
-transformers>=4.30.0
-Pillow>=9.0.0
+# ============================================================================
+# SmartBiz AI — Complete Requirements
+# Python 3.12.x required (3.14 not yet supported by pydantic-core wheels)
+# Install: pip install -r requirements.txt
+# ============================================================================
+
+# ── Web Framework ────────────────────────────────────────────────────────────
+fastapi>=0.111.0
+uvicorn[standard]>=0.24.0
+python-multipart>=0.0.6
+starlette>=0.37.0
+
+# ── Database ─────────────────────────────────────────────────────────────────
+psycopg2-binary>=2.9.0
+sqlmodel>=0.0.18
+sqlalchemy>=2.0.0
+# pgvector — VECTOR column type + psycopg2 adapter for chat_memories
+pgvector>=0.3.0
+
+# ── Auth & Security ───────────────────────────────────────────────────────────
+bcrypt>=4.0.0
+python-jose[cryptography]>=3.3.0
+passlib[bcrypt]>=1.7.4
+
+# ── Pydantic (must match FastAPI version) ────────────────────────────────────
+pydantic>=2.7.0
+pydantic-settings>=2.0.0
+
+# ── LLM & AI Router ──────────────────────────────────────────────────────────
+openai>=1.30.0
+
+# ── OCR Pipeline ─────────────────────────────────────────────────────────────
 easyocr>=1.7.0
 opencv-python>=4.8.0
-numpy>=1.24.0,<2.3.0
+Pillow>=10.0.0
+scikit-image>=0.22.0
+
+# ── LayoutLMv3 Fine-tuning & Inference ───────────────────────────────────────
+torch>=2.0.0
+transformers>=4.40.0
 datasets>=2.19.0
 seqeval>=1.2.2
 accelerate>=0.30.0
-fastapi>=0.104.0
-uvicorn[standard]>=0.24.0
-python-multipart>=0.0.6
-streamlit>=1.28.0
-# Database
-psycopg2-binary>=2.9.0
-sqlmodel>=0.0.14
-# pgvector — VECTOR column type + psycopg2 adapter for the chat_memories memory layer
-pgvector>=0.2.5
-# APScheduler — background auto-reorder job for the Supply Chain module
-apscheduler>=3.10
-# LangChain and LLM
-langchain>=0.0.350
-langchain-openai>=0.1.0
-openai>=1.0.0
-pydantic>=2.0.0
-tabulate>=0.9.0
-# Embeddings and FAISS
-sentence-transformers>=2.2.0
-faiss-cpu>=1.7.4
-# For GPU support (optional, uncomment if you have CUDA)
-# faiss-gpu>=1.7.4
-# Data processing
+timm>=0.9.0
+
+# ── Long-term Memory (pgvector embedding model) ───────────────────────────────
+sentence-transformers>=3.0.0
+
+# ── Scheduler (Supply Chain auto-reorder + Executive daily summary) ───────────
+apscheduler>=3.10.0
+
+# ── PDF Generation (invoices, P&L reports) ───────────────────────────────────
+reportlab>=4.0.0
+fpdf2>=2.7.0
+
+# ── Data Processing & Utilities ──────────────────────────────────────────────
+numpy>=1.24.0,<2.3.0
 pandas>=2.0.0
 rapidfuzz>=3.9.0
+tabulate>=0.9.0
 python-dotenv>=1.0.0
-bcrypt>=4.0.0
-python-jose[cryptography]>=3.3.0
-reportlab>=4.0.0
-scikit-image>=0.22.0
+
+# ── Machine Learning Utilities ────────────────────────────────────────────────
 scikit-learn>=1.3.0
 
-fpdf2>=2.7
+# ── Timezone (tz_utils.local_now — Pakistan Standard Time) ───────────────────
+pytz>=2024.1
+
+# ── HTTP Client (used by openai + HuggingFace router calls) ──────────────────
+httpx>=0.27.0
+
+# ── Logging & Monitoring ─────────────────────────────────────────────────────
+python-json-logger>=2.0.0
+
+# ── Removed from original (no longer used) ───────────────────────────────────
+# langchain — replaced by direct openai client calls in chat_engine.py
+# langchain-openai — same reason
+# streamlit — replaced by React 19 frontend
+# faiss-cpu — replaced by pgvector for similarity search

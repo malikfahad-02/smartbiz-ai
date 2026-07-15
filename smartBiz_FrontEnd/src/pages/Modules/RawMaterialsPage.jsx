@@ -16,6 +16,7 @@ import {
 import { fetchRawMaterials, createRawMaterial } from '@/services/api';
 import Modal from '@/components/UI/Modal';
 import Badge from '@/components/UI/Badge';
+import UnitSelect from '@/components/UnitSelect';
 import './ProductionPage.css';
 import './RawMaterialsPage.css';
 
@@ -142,7 +143,9 @@ export default function RawMaterialsPage() {
                       <td><span className="prod-product-name">{r.item_name}</span></td>
                       <td><span className="prod-product-sku">{r.sku}</span></td>
                       <td style={{ textAlign: 'right', fontWeight: 600, color: low ? '#f87171' : undefined }}>
-                        {r.quantity}{low ? ' ⚠' : ''}
+                        {r.quantity}
+                        <span className="prod-muted" style={{ fontSize: '0.78rem', marginLeft: 4 }}>{r.unit_of_measure || 'pcs'}</span>
+                        {low ? ' ⚠' : ''}
                       </td>
                       <td style={{ textAlign: 'right' }}>{fmtMoney(r.unit_cost)}</td>
                       <td>{r.supplier || <span className="prod-muted">—</span>}</td>
@@ -177,7 +180,7 @@ export default function RawMaterialsPage() {
 
 function CreateRawMaterialModal({ onClose, onCreated }) {
   const [form, setForm] = useState({
-    item_name: '', sku: '', quantity: 0, unit_cost: 0, reorder_level: 10,
+    item_name: '', sku: '', quantity: 0, unit_of_measure: 'pcs', unit_cost: 0, reorder_level: 10,
     supplier: '', lead_time_days: '', material_grade: '', expiry_date: '',
   });
   const [busy, setBusy] = useState(false);
@@ -193,6 +196,7 @@ function CreateRawMaterialModal({ onClose, onCreated }) {
       const data = {
         item_name: form.item_name.trim(),
         quantity: Number(form.quantity) || 0,
+        unit_of_measure: form.unit_of_measure || 'pcs',
         unit_cost: Number(form.unit_cost) || 0,
         reorder_level: Number(form.reorder_level) || 10,
       };
@@ -243,6 +247,9 @@ function CreateRawMaterialModal({ onClose, onCreated }) {
             <span>Quantity</span>
             <input type="number" min="0" value={form.quantity} onChange={(e) => set('quantity', e.target.value)} />
           </label>
+          <div className="prod-field">
+            <UnitSelect value={form.unit_of_measure} onChange={(u) => set('unit_of_measure', u)} label="Unit" />
+          </div>
         </div>
 
         <div className="prod-field-row">

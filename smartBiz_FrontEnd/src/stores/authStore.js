@@ -54,4 +54,14 @@ const useAuthStore = create((set) => ({
   },
 }));
 
+// ── Role selectors ───────────────────────────────────────────────────────────
+// The 4-value role ("Admin" | "Manager" | "Cashier" | "Accountant") lives on the
+// stored `user` object (from the login response) and survives refresh because
+// `user` is hydrated from localStorage on init.
+export const useRole = () => useAuthStore((s) => s.user?.role || null);
+export const useIsAdmin = () => useAuthStore((s) => s.user?.role === 'Admin');
+export const useIsManager = () => useAuthStore((s) => ['Admin', 'Manager'].includes(s.user?.role));
+export const useCanAccessFinance = () =>
+  useAuthStore((s) => ['Admin', 'Manager', 'Accountant'].includes(s.user?.role));
+
 export default useAuthStore;

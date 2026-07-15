@@ -1,9 +1,12 @@
 import { useState, useRef, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import useChatStore from '@/stores/chatStore';
 import { getChatHistory } from '@/services/api';
 import ChatMessage from './ChatMessage';
 import ChatInput from './ChatInput';
+import SuggestedPrompts from '@/components/SuggestedPrompts';
+import StatusBanner from '@/components/StatusBanner';
 import FormTriggerModal from './FormTriggerModal';
 import Button from '@/components/UI/Button';
 import { HiOutlineTrash } from 'react-icons/hi2';
@@ -27,8 +30,40 @@ export default function ChatPage() {
     pdfLoading,
     pendingFormTrigger,
     closeFormTrigger,
+    chatError,
+    heuristicMode,
+    dismissBanner,
+    retryLastMessage,
   } = useChatStore();
   const messagesEndRef = useRef(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const promptParamSent = useRef(false);
+  const [heuristicDismissed, setHeuristicDismissed] = useState(false);
+
+  // When the assistant comes back online, allow the offline indicator to show
+  // again on the next degraded turn.
+  useEffect(() => {
+    if (!heuristicMode) setHeuristicDismissed(false);
+  }, [heuristicMode]);
+
+  // Error banners take priority over the (lower-severity) offline indicator.
+  const bannerVariant = chatError
+    ? chatError.type
+    : (heuristicMode && !heuristicDismissed ? 'heuristic' : null);
+
+  // Pre-populate + auto-send a prompt passed via ?prompt= (e.g. from the TopBar
+  // "Ask about this page" button). Guarded so React StrictMode's double-effect
+  // in dev doesn't send twice.
+  useEffect(() => {
+    const incoming = searchParams.get('prompt');
+    if (incoming && !promptParamSent.current) {
+      promptParamSent.current = true;
+      sendMessage(incoming);
+      // Strip the param so a refresh doesn't re-send.
+      searchParams.delete('prompt');
+      setSearchParams(searchParams, { replace: true });
+    }
+  }, [searchParams, setSearchParams, sendMessage]);
 
   // Hydrate chat history from persistent storage on mount
   useEffect(() => {
@@ -130,6 +165,22 @@ export default function ChatPage() {
 
           <div ref={messagesEndRef} />
         </div>
+
+        {/* Contextual suggestions (hide after first message) */}
+        <SuggestedPrompts />
+
+        {/* Degraded-state banner (network/server error or offline mode) */}
+        {bannerVariant && (
+          <StatusBanner
+            key={bannerVariant}
+            variant={bannerVariant}
+            onAction={retryLastMessage}
+            onDismiss={() => {
+              if (bannerVariant === 'heuristic') setHeuristicDismissed(true);
+              else dismissBanner();
+            }}
+          />
+        )}
 
         {/* Input */}
         <ChatInput onSend={sendMessage} disabled={isTyping} />

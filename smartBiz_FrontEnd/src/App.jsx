@@ -2,6 +2,7 @@ import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-route
 import { Toaster } from 'react-hot-toast';
 import useAuthStore from '@/stores/authStore';
 import Layout from '@/components/Layout/Layout';
+import LandingPage from '@/pages/LandingPage';
 import LoginPage from '@/pages/Auth/LoginPage';
 import SignUpPage from '@/pages/Auth/SignUpPage';
 import DashboardPage from '@/pages/Dashboard/DashboardPage';
@@ -14,6 +15,9 @@ import RawMaterialsPage from '@/pages/Modules/RawMaterialsPage';
 import SupplyChainPage from '@/pages/Modules/SupplyChainPage';
 import AuditLogPage from '@/pages/Modules/AuditLogPage';
 import AIDashboardPage from '@/pages/AIDashboard/AIDashboardPage';
+import AIFeedbackPage from '@/pages/AIFeedbackPage';
+import ExecutiveDashboardPage from '@/pages/ExecutiveDashboardPage';
+import ProfitReportPage from '@/pages/ProfitReportPage';
 import ErrorBoundary from '@/components/UI/ErrorBoundary';
 import './App.css';
 
@@ -45,6 +49,8 @@ export default function App() {
         }}
       />
       <Routes>
+        {/* Public marketing landing page — no auth wrapper */}
+        <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/signup" element={<SignUpPage />} />
         <Route
@@ -54,22 +60,25 @@ export default function App() {
             </ProtectedRoute>
           }
         >
-          <Route path="/" element={<DashboardPage />} />
+          <Route path="/app" element={<DashboardPage />} />
+          <Route path="/executive" element={<ExecutiveDashboardPage />} />
           <Route path="/receipts" element={<ReceiptsPage />} />
           <Route path="/chat" element={<ChatPage />} />
           <Route path="/inventory" element={<ModulePage />} />
           <Route path="/sales" element={<ModulePage />} />
           <Route path="/finance" element={<ModulePage />} />
+          <Route path="/profit-report" element={<ProfitReportPage />} />
           <Route path="/hr" element={<ModulePage />} />
           <Route path="/attendance" element={<AttendancePage />} />
           <Route path="/production" element={<ProductionPage />} />
           <Route path="/raw-materials" element={<RawMaterialsPage />} />
           <Route path="/supply-chain" element={<SupplyChainPage />} />
           <Route path="/audit-log" element={<AuditLogPage />} />
+          <Route path="/admin/ai-feedback" element={<AIFeedbackPage />} />
           <Route path="/customers" element={<ModulePage />} />
           <Route path="/ai-dashboard" element={<AIDashboardPage />} />
         </Route>
-        <Route path="*" element={<Navigate to="/" replace />} />
+        <Route path="*" element={<Navigate to="/app" replace />} />
       </Routes>
     </BrowserRouter>
   );

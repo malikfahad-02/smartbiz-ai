@@ -1,11 +1,13 @@
 import { useState, useEffect } from 'react';
-import { Bot, Info, BarChart2, PenLine, SquarePen } from 'lucide-react';
+import { Bot, Info, BarChart2, PenLine, SquarePen, ThumbsDown } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import Badge from '@/components/UI/Badge';
 import Button from '@/components/UI/Button';
+import UnitSelect from '@/components/UnitSelect';
 import { HiOutlineCheck, HiOutlineXMark } from 'react-icons/hi2';
 import { authHeaders } from '@/services/api';
+import useChatStore from '@/stores/chatStore';
 import './ChatMessage.css';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
@@ -276,6 +278,8 @@ const darkLabel = {
 // ─── Standard single-item HITL form (chat-based modifications) ───────────────
 function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
   const isSale = payload?.target_table === 'sale_records';
+  // Profit preview from the backend (app.py attaches it onto the payload for sales).
+  const salePreview = payload?.sale_preview || null;
 
   const [formData, setFormData] = useState(() => {
     const raw = payload?.new_data || payload?.data || {};
@@ -294,7 +298,11 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
     if (!isSale) return;
     fetch(`${API_BASE}/api/customers`, { headers: authHeaders() })
       .then((r) => r.json())
-      .then((data) => setCustomers(Array.isArray(data) ? data : []))
+      .then((res) => {
+        // GET /api/customers is wrapped as { ok, data: [...] }; tolerate a raw array too.
+        const list = Array.isArray(res) ? res : (Array.isArray(res?.data) ? res.data : []);
+        setCustomers(list);
+      })
       .catch((err) => console.warn('[SingleItemForm] customers fetch failed:', err));
   }, [isSale]);
 
@@ -432,6 +440,18 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
           // Hide sale_price for sales — it's computed as Grand Total from qty × unit_price
           if (isSale && key === 'sale_price') return null;
           const rawVal = formData[key];
+          // Render the unit field as a proper grouped dropdown (validated on confirm).
+          if (key === 'unit_of_measure') {
+            return (
+              <div key={key} style={{ marginBottom: '12px' }}>
+                <UnitSelect
+                  value={rawVal || 'pcs'}
+                  onChange={(v) => setFormData((prev) => ({ ...prev, [key]: v }))}
+                  label="Unit of measure"
+                />
+              </div>
+            );
+          }
           return (
             <div key={key} style={{ marginBottom: '12px' }}>
               <label style={{ display: 'block', fontWeight: 600, marginBottom: '4px', fontSize: '0.72rem', textTransform: 'uppercase', letterSpacing: '0.05em', color: 'rgba(255,255,255,0.5)' }}>
@@ -504,6 +524,62 @@ function SingleItemForm({ payload, onConfirm, onDiscard, onClose }) {
               <span style={{ color: '#60a5fa', fontSize: '1.1rem' }}>${grandTotal.toFixed(2)}</span>
             </div>
           </div>
+
+          {/* Profit Summary card — cost vs selling price + gross profit */}
+          {salePreview && (
+            <div style={{
+              background: 'rgba(13,13,26,0.6)',
+              border: `1px solid ${salePreview.selling_below_cost ? '#F09595' : '#5DCAA5'}`,
+              borderRadius: '10px', padding: '14px 16px', marginBottom: '16px',
+            }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                <tbody>
+                  <tr>
+                    <td style={{ color: '#888780', fontSize: '13px', paddingBottom: '6px' }}>Cost Price (COGS)</td>
+                    <td style={{ color: '#e0dff5', textAlign: 'right', fontFamily: 'monospace' }}>
+                      Rs. {Number(salePreview.cost_price || 0).toFixed(2)} / unit
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style={{ color: '#888780', fontSize: '13px', paddingBottom: '6px' }}>Selling Price</td>
+                    <td style={{ color: '#e0dff5', textAlign: 'right', fontFamily: 'monospace', fontWeight: 600 }}>
+                      Rs. {Number(salePreview.unit_price || 0).toFixed(2)} / unit
+                    </td>
+                  </tr>
+                  <tr><td colSpan={2}><div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', margin: '6px 0' }} /></td></tr>
+                  <tr>
+                    <td style={{ color: '#888780', fontSize: '13px', paddingBottom: '6px' }}>Total Revenue</td>
+                    <td style={{ color: '#e0dff5', textAlign: 'right', fontFamily: 'monospace' }}>
+                      Rs. {Number(salePreview.grand_total || 0).toFixed(2)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style={{ color: '#888780', fontSize: '13px', paddingBottom: '6px' }}>Total Cost</td>
+                    <td style={{ color: '#e0dff5', textAlign: 'right', fontFamily: 'monospace' }}>
+                      Rs. {Number(salePreview.total_cost || 0).toFixed(2)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style={{ fontSize: '14px', fontWeight: 700, color: salePreview.selling_below_cost ? '#F09595' : '#5DCAA5', paddingTop: '6px' }}>
+                      {salePreview.selling_below_cost ? '⚠️ Loss' : '💰 Gross Profit'}
+                    </td>
+                    <td style={{ textAlign: 'right', fontFamily: 'monospace', fontWeight: 700, fontSize: '16px', color: salePreview.selling_below_cost ? '#F09595' : '#5DCAA5', paddingTop: '6px' }}>
+                      Rs. {Math.abs(Number(salePreview.profit_amount || 0)).toFixed(2)}
+                      <span style={{ fontSize: '12px', marginLeft: '6px', opacity: 0.8 }}>
+                        ({salePreview.profit_margin}%)
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              {salePreview.selling_below_cost && (
+                <p style={{ color: '#F09595', fontSize: '12px', margin: '10px 0 0', padding: '8px', background: 'rgba(240,149,149,0.08)', borderRadius: '6px' }}>
+                  ⚠️ You are selling below your cost price. You will lose
+                  Rs. {Math.abs(Number(salePreview.profit_amount || 0)).toFixed(2)} on this sale.
+                </p>
+              )}
+            </div>
+          )}
         </>
       )}
 
@@ -875,7 +951,7 @@ function GenericPendingCard({ pending, onConfirm, onDiscard }) {
   // A few key fields, shown only if present, so the card is self-explanatory.
   const summary = [
     p.product_name && ['Product', p.product_name],
-    p.quantity_to_produce != null && ['Quantity', `${p.quantity_to_produce} units`],
+    p.quantity_to_produce != null && ['Quantity', `${p.quantity_to_produce} ${p.unit_of_measure || 'pcs'}`],
     p.assigned_to_name && ['Assigned to', p.assigned_to_name],
     p.deadline && ['Deadline', String(p.deadline).slice(0, 10)],
   ].filter(Boolean);
@@ -911,8 +987,143 @@ function GenericPendingCard({ pending, onConfirm, onDiscard }) {
 }
 
 // ─── Main ChatMessage component ───────────────────────────────────────────────
+// Render a teach_hint, turning phrases after "Try:" or in 'single quotes' into
+// clickable links that send that phrase as a new chat message.
+function renderTeachHint(hint, sendMessage) {
+  if (!hint) return null;
+  const parts = hint.split(/(Try: '[^']+'|'[^']+')/g);
+  return parts.map((part, i) => {
+    const tryMatch = part.match(/^Try: '([^']+)'$/);
+    const quoteMatch = part.match(/^'([^']+)'$/);
+    const clickableText = tryMatch?.[1] || quoteMatch?.[1];
+    if (clickableText) {
+      return (
+        <span
+          key={i}
+          role="button"
+          tabIndex={0}
+          onClick={() => sendMessage(clickableText)}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendMessage(clickableText); } }}
+          style={{
+            color: '#5DCAA5', cursor: 'pointer', textDecoration: 'underline',
+            textDecorationStyle: 'dotted', fontStyle: 'normal', fontWeight: 500,
+          }}
+          title={`Click to send: "${clickableText}"`}
+        >
+          {tryMatch ? `Try: "${clickableText}"` : `"${clickableText}"`}
+        </span>
+      );
+    }
+    return <span key={i}>{part}</span>;
+  });
+}
+
+// ─── Thumbs-down feedback control ─────────────────────────────────────────────
+// Hover-reveal 👎 at the bottom-right of an assistant bubble. Click opens an inline
+// panel (no modal) to pick what was wrong + optional details. Flagged state is
+// ephemeral local state keyed off the message — the permanent record lives in the DB.
+const FEEDBACK_OPTIONS = [
+  { value: 'wrong_answer',   label: 'Wrong answer — the facts were incorrect' },
+  { value: 'wrong_table',    label: 'Searched wrong table — looked in the wrong module' },
+  { value: 'not_understood', label: "Didn't understand — couldn't parse what I was asking" },
+  { value: 'hallucinated',   label: "Made something up — invented data that doesn't exist" },
+  { value: 'other',          label: 'Other' },
+];
+
+function FeedbackControl({ message }) {
+  const submitFeedback = useChatStore((s) => s.submitFeedback);
+  const [open, setOpen] = useState(false);
+  const [flagged, setFlagged] = useState(false);
+  const [selected, setSelected] = useState('wrong_answer');
+  const [comment, setComment] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+
+  const handleSubmit = async () => {
+    setSubmitting(true);
+    await submitFeedback(message.id, selected, comment);
+    setSubmitting(false);
+    setSubmitted(true);
+    // After a brief thank-you, collapse the panel and show the permanent Flagged pill.
+    setTimeout(() => { setOpen(false); setSubmitted(false); setFlagged(true); }, 2000);
+  };
+
+  if (flagged) {
+    return (
+      <div className="chat-feedback-flagged" aria-live="polite">✓ Flagged</div>
+    );
+  }
+
+  return (
+    <div className="chat-feedback">
+      {!open && (
+        <button
+          type="button"
+          className="chat-feedback-btn"
+          aria-label="Flag this response as unhelpful"
+          title="This response was unhelpful"
+          onClick={() => setOpen(true)}
+        >
+          <ThumbsDown className="w-3.5 h-3.5" />
+        </button>
+      )}
+
+      <div className={`chat-feedback-panel ${open ? 'open' : ''}`}>
+        {open && (
+          submitted ? (
+            <div className="chat-feedback-thanks">✓ Thank you, your feedback was recorded</div>
+          ) : (
+            <>
+              <div className="chat-feedback-title">What was wrong with this response?</div>
+              <div className="chat-feedback-options">
+                {FEEDBACK_OPTIONS.map((opt) => (
+                  <label key={opt.value} className="chat-feedback-option">
+                    <input
+                      type="radio"
+                      name={`fb-${message.id}`}
+                      value={opt.value}
+                      checked={selected === opt.value}
+                      onChange={() => setSelected(opt.value)}
+                    />
+                    <span>{opt.label}</span>
+                  </label>
+                ))}
+              </div>
+              <textarea
+                className="chat-feedback-comment"
+                placeholder="Add details (optional)"
+                maxLength={200}
+                value={comment}
+                onChange={(e) => setComment(e.target.value)}
+              />
+              <div className="chat-feedback-actions">
+                <button
+                  type="button"
+                  className="chat-feedback-submit"
+                  disabled={submitting}
+                  onClick={handleSubmit}
+                >
+                  {submitting ? 'Submitting…' : 'Submit feedback'}
+                </button>
+                <button
+                  type="button"
+                  className="chat-feedback-cancel"
+                  onClick={() => setOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </>
+          )
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function ChatMessage({ message, pendingAction, onConfirm, onDiscard, onClose, onDownloadPdf, pdfLoading, onOpenForm }) {
   const isUser = message.role === 'user';
+  const sendMessage = useChatStore((s) => s.sendMessage);
 
   // Determine which HITL form mode to render
   const isBatchOCR =
@@ -998,6 +1209,29 @@ export default function ChatMessage({ message, pendingAction, onConfirm, onDisca
 
         </div>
 
+        {/* Teaching hint — subtle purple tip below the response */}
+        {!isUser && message.teach_hint && (
+          <div
+            aria-label={`Tip: ${message.teach_hint}`}
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 6,
+              marginTop: 8,
+              padding: '8px 12px',
+              background: 'rgba(83, 74, 183, 0.08)',
+              border: '1px solid rgba(175, 169, 236, 0.2)',
+              borderRadius: 8,
+              maxWidth: '90%',
+            }}
+          >
+            <span style={{ fontSize: 14, flexShrink: 0 }}>💡</span>
+            <span style={{ fontSize: 12, color: '#AFA9EC', lineHeight: 1.5, fontStyle: 'italic' }}>
+              {renderTeachHint(message.teach_hint, sendMessage)}
+            </span>
+          </div>
+        )}
+
         {/* Structured data table with backend PDF download button */}
         {!isUser && message.table_data && (
           <DataTable tableData={message.table_data} fileUrl={message.file_url || null} />
@@ -1063,6 +1297,11 @@ export default function ChatMessage({ message, pendingAction, onConfirm, onDisca
             form={message.form}
             prefilledData={message.prefilled_data}
           />
+        )}
+
+        {/* Thumbs-down feedback — assistant text responses only (not HITL cards) */}
+        {!isUser && message.content && !message.payload && !message.pendingActionData && message.intent !== 'open_form' && (
+          <FeedbackControl message={message} />
         )}
 
         <span className="chat-msg-time">{formatTime(message.timestamp)}</span>

@@ -1,0 +1,567 @@
+/* ============================================================================
+   LandingPage.css — public marketing landing page for SmartBiz AI.
+   All design tokens are scoped to .landing-root so they never leak into or
+   collide with the authenticated app's global theme.
+   ============================================================================ */
+
+.landing-root {
+  --bg:          #0D0D1A;
+  --surface:     #1A1A35;
+  --surface2:    #22223a;
+  --purple:      #534AB7;
+  --purple-lit:  #6B62CC;
+  --purple-soft: #AFA9EC;
+  --green:       #5DCAA5;
+  --amber:       #EF9F27;
+  --text:        #E0DFF5;
+  --text-muted:  #888780;
+  --border:      rgba(255, 255, 255, 0.08);
+  --font-display: 'Space Grotesk', sans-serif;
+  --font-body:    'Inter', sans-serif;
+  --font-mono:    'JetBrains Mono', monospace;
+
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-body);
+  min-height: 100vh;
+  overflow-x: hidden;
+  position: relative;
+}
+
+.landing-root *,
+.landing-root *::before,
+.landing-root *::after { box-sizing: border-box; }
+
+.landing-root h1,
+.landing-root h2,
+.landing-root h3 { margin: 0; font-family: var(--font-display); }
+
+.landing-root p { margin: 0; }
+
+.landing-root a { text-decoration: none; color: inherit; }
+
+.landing-root button { font-family: inherit; cursor: pointer; border: none; background: none; }
+
+/* ── Scroll-reveal animation primitives ─────────────────────────────────── */
+.anim-hidden {
+  opacity: 0;
+  transform: translateY(24px);
+  transition: opacity 0.55s ease, transform 0.55s ease;
+}
+.anim-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* ============================================================================
+   1 — NAVBAR
+   ============================================================================ */
+.lp-nav {
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 32px;
+  background: transparent;
+  transition: background 0.3s ease, backdrop-filter 0.3s ease, border-color 0.3s ease;
+  border-bottom: 1px solid transparent;
+  animation: navSlideDown 0.4s ease-out 0.1s both;
+}
+.lp-nav.scrolled {
+  background: rgba(13, 13, 26, 0.85);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border-bottom: 1px solid var(--border);
+}
+@keyframes navSlideDown {
+  from { transform: translateY(-60px); opacity: 0; }
+  to   { transform: translateY(0);     opacity: 1; }
+}
+
+.lp-brand { display: flex; align-items: center; gap: 10px; }
+.lp-brand-name { font-family: var(--font-display); font-weight: 600; font-size: 20px; color: var(--text); }
+.lp-hex { width: 26px; height: 26px; flex-shrink: 0; }
+
+.lp-nav-actions { display: flex; align-items: center; gap: 10px; }
+
+.lp-btn {
+  height: 36px;
+  border-radius: 8px;
+  padding: 0 18px;
+  font-family: var(--font-body);
+  font-weight: 500;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: all 0.18s ease;
+  white-space: nowrap;
+}
+.lp-btn-ghost {
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  background: transparent;
+}
+.lp-btn-ghost:hover { border-color: var(--purple); color: var(--purple-soft); }
+.lp-btn-filled {
+  background: var(--purple);
+  color: #fff;
+}
+.lp-btn-filled:hover { background: var(--purple-lit); transform: scale(1.02); }
+
+/* Large CTA variant */
+.lp-btn-lg { height: 48px; border-radius: 10px; padding: 0 28px; font-size: 16px; font-weight: 600; }
+
+/* ============================================================================
+   2 — HERO
+   ============================================================================ */
+.lp-hero {
+  position: relative;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 120px 24px 64px;
+  overflow: hidden;
+}
+.lp-hero-grid {
+  position: absolute; inset: 0;
+  background-image: radial-gradient(circle, rgba(175, 169, 236, 0.12) 1px, transparent 1px);
+  background-size: 32px 32px;
+  pointer-events: none;
+  mask-image: radial-gradient(ellipse 90% 70% at 50% 30%, #000 30%, transparent 75%);
+  -webkit-mask-image: radial-gradient(ellipse 90% 70% at 50% 30%, #000 30%, transparent 75%);
+}
+.lp-hero-orb {
+  position: absolute; inset: 0;
+  background: radial-gradient(ellipse 800px 600px at 50% 40%, rgba(83, 74, 183, 0.15) 0%, transparent 70%);
+  animation: orbDrift 8s ease-in-out infinite alternate;
+  pointer-events: none;
+}
+@keyframes orbDrift {
+  0%   { transform: translate(0, 0) scale(1); }
+  50%  { transform: translate(-30px, 20px) scale(1.05); }
+  100% { transform: translate(20px, -15px) scale(0.97); }
+}
+
+.lp-hero-content { position: relative; z-index: 2; max-width: 780px; width: 100%; }
+
+.lp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(83, 74, 183, 0.15);
+  border: 1px solid rgba(83, 74, 183, 0.35);
+  color: var(--purple-soft);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  padding: 6px 14px;
+  border-radius: 100px;
+  animation: fadeUp 0.5s ease-out 0.2s both;
+}
+
+.lp-hero-title {
+  font-weight: 700;
+  font-size: 64px;
+  line-height: 1.1;
+  color: var(--text);
+  margin-top: 24px;
+  animation: fadeUp 0.6s ease-out 0.3s both;
+}
+.lp-grad-text {
+  background: linear-gradient(135deg, var(--purple) 0%, var(--purple-soft) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+}
+
+.lp-hero-sub {
+  font-size: 18px;
+  color: var(--text-muted);
+  max-width: 580px;
+  margin: 20px auto 0;
+  line-height: 1.6;
+  animation: fadeUp 0.6s ease-out 0.45s both;
+}
+
+.lp-hero-ctas {
+  display: flex;
+  gap: 14px;
+  justify-content: center;
+  flex-wrap: wrap;
+  margin-top: 34px;
+  animation: fadeUp 0.6s ease-out 0.6s both;
+}
+
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(18px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+/* ============================================================================
+   3 — LIVE AI DEMO WIDGET
+   ============================================================================ */
+.lp-demo-wrap { margin-top: 48px; width: 100%; display: flex; flex-direction: column; align-items: center;
+  animation: fadeUp 0.6s ease-out 0.75s both; }
+.lp-demo {
+  width: 100%;
+  max-width: 520px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: 0 0 60px rgba(83, 74, 183, 0.15), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+  overflow: hidden;
+  text-align: left;
+}
+.lp-demo-header {
+  display: flex;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  position: relative;
+}
+.lp-demo-dots { display: flex; gap: 6px; }
+.lp-demo-dot { width: 8px; height: 8px; border-radius: 50%; }
+.lp-demo-dot.r { background: #ED6A5E; }
+.lp-demo-dot.y { background: #F4BF4F; }
+.lp-demo-dot.g { background: #61C554; }
+.lp-demo-title {
+  position: absolute; left: 0; right: 0; text-align: center;
+  font-family: var(--font-display); font-weight: 500; font-size: 12px; color: var(--text-muted);
+  pointer-events: none;
+}
+.lp-demo-body {
+  padding: 18px 16px;
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  justify-content: flex-end;
+}
+.lp-msg-row { display: flex; align-items: flex-end; gap: 8px; }
+.lp-msg-row.user { justify-content: flex-end; }
+.lp-msg-row.bot  { justify-content: flex-start; }
+
+.lp-avatar {
+  width: 26px; height: 26px; border-radius: 50%; flex-shrink: 0;
+  background: linear-gradient(135deg, var(--purple) 0%, var(--purple-soft) 100%);
+  display: flex; align-items: center; justify-content: center;
+  font-family: var(--font-display); font-size: 10px; font-weight: 700; color: #fff;
+}
+.lp-bubble {
+  padding: 10px 14px;
+  font-size: 14px;
+  line-height: 1.5;
+  font-family: var(--font-body);
+}
+.lp-bubble.user {
+  background: var(--purple);
+  color: #fff;
+  border-radius: 12px 12px 4px 12px;
+  max-width: 80%;
+}
+.lp-bubble.bot {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 12px 12px 12px 4px;
+  max-width: 85%;
+}
+.lp-caret {
+  display: inline-block; width: 2px; height: 1em; vertical-align: text-bottom;
+  background: currentColor; margin-left: 1px; animation: caretBlink 0.8s step-end infinite;
+}
+@keyframes caretBlink { 50% { opacity: 0; } }
+
+.lp-thinking { display: inline-flex; gap: 4px; align-items: center; padding: 4px 2px; }
+.lp-thinking span {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--purple-soft);
+  animation: bounceDot 1.2s ease-in-out infinite;
+}
+.lp-thinking span:nth-child(2) { animation-delay: 0.16s; }
+.lp-thinking span:nth-child(3) { animation-delay: 0.32s; }
+@keyframes bounceDot {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.5; }
+  30% { transform: translateY(-4px); opacity: 1; }
+}
+
+.lp-demo-caption {
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+/* ============================================================================
+   4 — STATS STRIP
+   ============================================================================ */
+.lp-stats {
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.lp-stat {
+  flex: 1 1 200px;
+  padding: 34px 24px;
+  text-align: center;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+}
+.lp-stat:last-child { border-right: none; }
+.lp-stat-num { font-family: var(--font-display); font-weight: 700; font-size: 32px; line-height: 1; }
+.lp-stat-label { font-family: var(--font-body); font-size: 13px; color: var(--text-muted); margin-top: 8px; }
+
+/* ============================================================================
+   Section scaffolding (shared)
+   ============================================================================ */
+.lp-section { padding: 96px 24px; max-width: 1160px; margin: 0 auto; }
+.lp-section-head { text-align: center; max-width: 640px; margin: 0 auto 56px; }
+.lp-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--purple-soft);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+.lp-h2 { font-family: var(--font-display); font-weight: 600; font-size: 42px; color: var(--text); margin-top: 14px; line-height: 1.15; }
+.lp-sub { font-size: 17px; color: var(--text-muted); margin-top: 16px; line-height: 1.6; }
+
+/* ============================================================================
+   5 — MODULES GRID
+   ============================================================================ */
+.lp-modules-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 18px;
+}
+.lp-module-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 24px;
+  transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s ease;
+}
+.lp-module-card:hover {
+  border-color: rgba(83, 74, 183, 0.4);
+  background: rgba(83, 74, 183, 0.05);
+  transform: translateY(-3px);
+}
+.lp-module-top { display: flex; align-items: center; justify-content: space-between; }
+.lp-module-icon { font-size: 28px; line-height: 1; }
+.lp-tag {
+  background: rgba(83, 74, 183, 0.15);
+  border: 1px solid rgba(83, 74, 183, 0.25);
+  color: var(--purple-soft);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  border-radius: 4px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+.lp-module-name { font-family: var(--font-display); font-weight: 600; font-size: 17px; color: var(--text); margin-top: 14px; }
+.lp-module-desc { font-size: 13px; color: var(--text-muted); line-height: 1.6; margin-top: 6px; }
+
+/* ============================================================================
+   6 — HOW IT WORKS
+   ============================================================================ */
+.lp-steps { display: flex; align-items: stretch; justify-content: center; gap: 0; flex-wrap: nowrap; }
+.lp-step {
+  position: relative;
+  flex: 1 1 0;
+  text-align: center;
+  padding: 24px 20px;
+}
+.lp-step-num {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 72px;
+  color: rgba(83, 74, 183, 0.08);
+  position: absolute;
+  top: -6px; left: 50%;
+  transform: translateX(-50%);
+  z-index: 0;
+  pointer-events: none;
+}
+.lp-step-inner { position: relative; z-index: 1; }
+.lp-step-icon { font-size: 48px; line-height: 1; }
+.lp-step-title { font-family: var(--font-display); font-weight: 600; font-size: 20px; color: var(--text); margin-top: 14px; }
+.lp-step-desc { font-size: 14px; color: var(--text-muted); line-height: 1.6; margin-top: 8px; max-width: 260px; margin-left: auto; margin-right: auto; }
+.lp-step-connector {
+  flex: 0 0 60px;
+  align-self: flex-start;
+  margin-top: 78px;
+  border-top: 2px dashed rgba(83, 74, 183, 0.3);
+  background-image: linear-gradient(90deg, var(--purple-soft) 50%, transparent 50%);
+  background-size: 12px 2px;
+  background-repeat: repeat-x;
+  background-position: 0 0;
+  height: 2px;
+  border: none;
+  animation: flowDash 1s linear infinite;
+}
+@keyframes flowDash { to { background-position: 24px 0; } }
+
+/* ============================================================================
+   7 — TECH STACK STRIP
+   ============================================================================ */
+.lp-tech { text-align: center; }
+.lp-tech-track {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: center;
+  margin-top: 28px;
+}
+.lp-tech-badge {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  transition: border-color 0.18s ease, color 0.18s ease;
+  white-space: nowrap;
+}
+.lp-tech-badge:hover { border-color: var(--purple-soft); color: var(--purple-soft); }
+
+/* ============================================================================
+   8 — TEAM
+   ============================================================================ */
+.lp-team-grid { display: flex; gap: 22px; justify-content: center; flex-wrap: wrap; }
+.lp-team-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 28px 24px;
+  text-align: center;
+  max-width: 300px;
+  flex: 1 1 260px;
+  transition: border-color 0.2s ease, transform 0.2s ease;
+}
+.lp-team-card:hover { border-color: rgba(83, 74, 183, 0.4); transform: translateY(-4px); }
+.lp-team-avatar {
+  width: 80px; height: 80px; border-radius: 50%;
+  margin: 0 auto;
+  display: flex; align-items: center; justify-content: center;
+  font-family: var(--font-display); font-weight: 700; font-size: 24px; color: #fff;
+  border: 2px solid rgba(83, 74, 183, 0.4);
+}
+.lp-team-name { font-family: var(--font-display); font-weight: 600; font-size: 18px; color: var(--text); margin-top: 14px; }
+.lp-team-roll { font-family: var(--font-mono); font-size: 12px; color: var(--purple-soft); margin-top: 2px; }
+.lp-team-role {
+  display: inline-block;
+  margin-top: 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--green);
+  background: rgba(93, 202, 165, 0.12);
+  border: 1px solid rgba(93, 202, 165, 0.25);
+  border-radius: 4px;
+  padding: 2px 10px;
+}
+.lp-team-linkedin {
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  width: 100%; height: 36px;
+  margin-top: 18px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 13px;
+  transition: all 0.18s ease;
+}
+.lp-team-linkedin:hover { background: var(--purple); border-color: var(--purple); color: #fff; }
+
+.lp-supervisor { text-align: center; margin-top: 48px; }
+.lp-supervisor-divider { width: 100%; max-width: 420px; height: 1px; background: var(--border); margin: 0 auto 28px; }
+.lp-supervisor-label { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); letter-spacing: 0.1em; }
+.lp-supervisor-name { font-family: var(--font-display); font-weight: 600; font-size: 20px; color: var(--text); margin-top: 6px; }
+.lp-supervisor-inst { font-size: 13px; color: var(--text-muted); margin-top: 4px; }
+
+/* ============================================================================
+   9 — FINAL CTA
+   ============================================================================ */
+.lp-final {
+  background: linear-gradient(135deg, rgba(83, 74, 183, 0.12) 0%, rgba(83, 74, 183, 0.05) 100%);
+  border-top: 1px solid rgba(83, 74, 183, 0.2);
+  text-align: center;
+  padding: 88px 24px;
+}
+.lp-final-title { font-family: var(--font-display); font-weight: 700; font-size: 40px; color: var(--text); line-height: 1.15; }
+.lp-final-sub { font-size: 17px; color: var(--text-muted); margin-top: 16px; }
+.lp-final-ctas { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; margin-top: 30px; }
+
+/* ============================================================================
+   10 — FOOTER
+   ============================================================================ */
+.lp-footer { background: var(--bg); border-top: 1px solid var(--border); padding: 32px 32px 24px; }
+.lp-footer-top {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 16px;
+  max-width: 1160px; margin: 0 auto;
+}
+.lp-footer-brand { display: flex; align-items: center; gap: 10px; }
+.lp-footer-tag { font-size: 12px; color: var(--text-muted); }
+.lp-footer-links { display: flex; gap: 20px; }
+.lp-footer-links a { font-size: 13px; color: var(--text-muted); transition: color 0.18s ease; }
+.lp-footer-links a:hover { color: var(--purple-soft); }
+.lp-footer-copy {
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+  line-height: 1.6;
+}
+
+/* ============================================================================
+   RESPONSIVE
+   ============================================================================ */
+@media (max-width: 1024px) {
+  .lp-modules-grid { grid-template-columns: repeat(2, 1fr); }
+  .lp-h2 { font-size: 34px; }
+  .lp-steps { flex-direction: column; align-items: center; gap: 12px; }
+  .lp-step-connector { display: none; }
+}
+
+@media (max-width: 640px) {
+  .lp-nav { padding: 12px 18px; }
+  .lp-hero { padding: 100px 18px 48px; }
+  .lp-hero-title { font-size: 36px; }
+  .lp-hero-sub { font-size: 16px; }
+  .lp-modules-grid { grid-template-columns: 1fr; }
+  .lp-section { padding: 72px 18px; }
+  .lp-h2 { font-size: 28px; }
+  .lp-final-title { font-size: 30px; }
+  .lp-hero-ctas, .lp-final-ctas { flex-direction: column; }
+  .lp-hero-ctas .lp-btn, .lp-final-ctas .lp-btn { width: 100%; }
+  .lp-stat { border-right: none; border-bottom: 1px solid rgba(255, 255, 255, 0.08); flex-basis: 100%; }
+  .lp-stat:last-child { border-bottom: none; }
+}
+
+/* ============================================================================
+   REDUCED MOTION
+   ============================================================================ */
+@media (prefers-reduced-motion: reduce) {
+  .landing-root .anim-hidden { opacity: 1; transform: none; transition: none; }
+  .landing-root .lp-hero-orb,
+  .landing-root .lp-nav,
+  .landing-root .lp-badge,
+  .landing-root .lp-hero-title,
+  .landing-root .lp-hero-sub,
+  .landing-root .lp-hero-ctas,
+  .landing-root .lp-demo-wrap,
+  .landing-root .lp-step-connector,
+  .landing-root .lp-thinking span,
+  .landing-root .lp-caret { animation: none !important; }
+}

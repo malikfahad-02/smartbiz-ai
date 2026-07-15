@@ -382,7 +382,7 @@ export default function AuditLogPage() {
                     <td>{r.user_name || <span className="audit-system">System</span>}</td>
                     <td><span className={`audit-pill ${actionClass(r.action)}`}>{r.action}</span></td>
                     <td><span className="audit-module-pill">{r.module}</span></td>
-                    <td className="audit-desc" title={r.description || ''}>{truncate(r.description)}</td>
+                    <td className="audit-desc" title={cleanDescription(r.description)}>{truncate(cleanDescription(r.description))}</td>
                     <td style={{ textAlign: 'center' }}>
                       {(r.before_state || r.after_state) ? (
                         <button className="audit-diff-btn" onClick={() => setDiffRow(r)}>
@@ -404,24 +404,17 @@ export default function AuditLogPage() {
         <Modal
           isOpen
           onClose={() => setDiffRow(null)}
-          title={`${diffRow.action} — ${fmtTime(diffRow.created_at)}`}
+          title={actionTitle(diffRow.action)}
           size="lg"
         >
           <div className="audit-diff">
-            <div className="audit-diff-meta">{diffRow.description}</div>
-            <div className="audit-diff-cols">
-              <div className="audit-diff-col">
-                <div className="audit-diff-label audit-diff-before">Before</div>
-                <pre className="audit-json">
-                  {diffRow.before_state ? JSON.stringify(diffRow.before_state, null, 2) : '(none)'}
-                </pre>
-              </div>
-              <div className="audit-diff-col">
-                <div className="audit-diff-label audit-diff-after">After</div>
-                <pre className="audit-json">
-                  {diffRow.after_state ? JSON.stringify(diffRow.after_state, null, 2) : '(none)'}
-                </pre>
-              </div>
+            <p style={{ color: '#888780', fontSize: 13, marginTop: -4, marginBottom: 10 }}>
+              {fmtTime(diffRow.created_at)} — {diffRow.user_name || 'System (auto)'}
+            </p>
+            <div className="audit-diff-meta">{cleanDescription(diffRow.description)}</div>
+            <div style={{ display: 'flex', gap: 16, marginTop: 16 }}>
+              <AuditStatePanel state={diffRow.before_state} label="Before" labelColor="#F09595" />
+              <AuditStatePanel state={diffRow.after_state} label="After" labelColor="#5DCAA5" />
             </div>
           </div>
         </Modal>

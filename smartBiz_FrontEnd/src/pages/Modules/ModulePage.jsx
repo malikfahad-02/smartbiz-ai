@@ -1,9 +1,12 @@
 import { useState, useEffect, useMemo } from 'react';
 import { useParams, useLocation } from 'react-router-dom';
-import { HiOutlineMagnifyingGlass, HiOutlineChevronUp, HiOutlineChevronDown, HiOutlineChevronLeft, HiOutlineChevronRight } from 'react-icons/hi2';
+import toast from 'react-hot-toast';
+import { HiOutlineMagnifyingGlass, HiOutlineChevronUp, HiOutlineChevronDown, HiOutlineChevronLeft, HiOutlineChevronRight, HiOutlinePlus, HiOutlinePencilSquare, HiOutlineTrash } from 'react-icons/hi2';
 import useDataStore from '@/stores/dataStore';
 import Badge from '@/components/UI/Badge';
 import Skeleton from '@/components/UI/Skeleton';
+import Modal from '@/components/UI/Modal';
+import { createCustomer, updateCustomer, deleteCustomer } from '@/services/api';
 import './ModulePage.css';
 
 const moduleConfigs = {
@@ -35,6 +38,7 @@ const moduleConfigs = {
           : undefined
         }>
           {row.quantity}
+          <span style={{ color: 'var(--text-muted)', fontSize: '0.78rem', marginLeft: 4 }}>{row.unit_of_measure || 'pcs'}</span>
           {row.quantity <= row.reorder_level && ' ⚠'}
         </span>
       )},
@@ -54,7 +58,12 @@ const moduleConfigs = {
       { key: 'sale_id', label: 'ID', width: '60px' },
       { key: 'item_name', label: 'Item' },
       { key: 'customer_name', label: 'Customer' },
-      { key: 'quantity_sold', label: 'Qty', align: 'right' },
+      { key: 'quantity_sold', label: 'Qty', align: 'right', render: (row) => (
+        <span>
+          {row.quantity_sold}
+          <span style={{ color: 'var(--text-muted)', fontSize: '0.78rem', marginLeft: 4 }}>{row.unit_of_measure || 'pcs'}</span>
+        </span>
+      )},
       { key: 'sale_price', label: 'Sale Price', align: 'right', format: 'currency' },
       { key: 'sale_date', label: 'Date', format: 'date' },
       { key: 'sale_date', label: 'Time', format: 'time' },
@@ -107,6 +116,7 @@ const moduleConfigs = {
   customers: {
     title: 'Customers',
     key: 'customers',
+    crud: true,   // enables the Add/Edit/Delete customer UI in this module
     columns: [
       { key: 'id', label: 'ID', width: '60px' },
       { key: 'full_name', label: 'Full Name' },
@@ -118,6 +128,8 @@ const moduleConfigs = {
     ],
   },
 };
+
+const EMPTY_CUSTOMER = { full_name: '', email: '', phone: '', address: '', company_name: '', notes: '' };
 
 const PAGE_SIZE = 10;
 
@@ -135,9 +147,23 @@ export default function ModulePage() {
   const [sortDir, setSortDir] = useState('asc');
   const [page, setPage] = useState(1);
 
+  // Customer CRUD (only used when config.crud is set)
+  const [showCustomerModal, setShowCustomerModal] = useState(false);
+  const [editingCustomer, setEditingCustomer] = useState(null);
+
   useEffect(() => {
     if (config) fetchModule(config.key);
   }, [config?.key]);
+
+  const openNewCustomer = () => { setEditingCustomer(null); setShowCustomerModal(true); };
+  const openEditCustomer = (row) => { setEditingCustomer(row); setShowCustomerModal(true); };
+
+  const handleDeleteCustomer = async (row) => {
+    if (!window.confirm(`Delete customer "${row.full_name}"? This cannot be undone.`)) return;
+    const res = await deleteCustomer(row.id);
+    if (res.success) { toast.success(`"${row.full_name}" deleted`); fetchModule('customers'); }
+    else toast.error(res.error || 'Failed to delete customer');
+  };
 
   const filtered = useMemo(() => {
     let rows = [...data];
@@ -215,6 +241,11 @@ export default function ModulePage() {
           />
         </div>
         <span className="module-count">{filtered.length} records</span>
+        {config.crud && (
+          <button className="module-btn module-btn-primary module-add-btn" onClick={openNewCustomer}>
+            <HiOutlinePlus /> Add Customer
+          </button>
+        )}
       </div>
 
       {/* Table */}
@@ -239,6 +270,7 @@ export default function ModulePage() {
                     </span>
                   </th>
                 ))}
+                {config.crud && <th style={{ textAlign: 'center', width: '110px' }}>Actions</th>}
               </tr>
             </thead>
             <tbody>
@@ -246,7 +278,7 @@ export default function ModulePage() {
                 <Skeleton variant="table-row" count={5} />
               ) : pageData.length === 0 ? (
                 <tr>
-                  <td colSpan={config.columns.length} className="empty-cell">
+                  <td colSpan={config.columns.length + (config.crud ? 1 : 0)} className="empty-cell">
                     <div className="empty-state">
                       <span className="empty-icon">📭</span>
                       <p>No records found</p>
@@ -267,6 +299,18 @@ export default function ModulePage() {
                           : formatValue(row[col.key], col.format)}
                       </td>
                     ))}
+                    {config.crud && (
+                      <td style={{ textAlign: 'center' }}>
+                        <div className="module-row-actions">
+                          <button className="icon-btn" title="Edit" onClick={() => openEditCustomer(row)}>
+                            <HiOutlinePencilSquare />
+                          </button>
+                          <button className="icon-btn icon-btn-danger" title="Delete" onClick={() => handleDeleteCustomer(row)}>
+                            <HiOutlineTrash />
+                          </button>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 ))
               )}
@@ -297,6 +341,102 @@ export default function ModulePage() {
           </div>
         )}
       </div>
+
+      {config.crud && showCustomerModal && (
+        <CustomerModal
+          customer={editingCustomer}
+          onClose={() => { setShowCustomerModal(false); setEditingCustomer(null); }}
+          onSaved={() => { setShowCustomerModal(false); setEditingCustomer(null); fetchModule('customers'); }}
+        />
+      )}
     </div>
+  );
+}
+
+// ===========================================================================
+// Customer create / edit modal
+// ===========================================================================
+function CustomerModal({ customer, onClose, onSaved }) {
+  const isEdit = !!customer;
+  const [form, setForm] = useState(
+    isEdit
+      ? {
+          full_name: customer.full_name || '',
+          email: customer.email || '',
+          phone: customer.phone || '',
+          address: customer.address || '',
+          company_name: customer.company_name || '',
+          notes: customer.notes || '',
+        }
+      : { ...EMPTY_CUSTOMER }
+  );
+  const [busy, setBusy] = useState(false);
+  const set = (k, v) => setForm((p) => ({ ...p, [k]: v }));
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!form.full_name.trim()) { toast.error('Customer name is required'); return; }
+    setBusy(true);
+    try {
+      const payload = {
+        full_name: form.full_name.trim(),
+        email: form.email.trim() || null,
+        phone: form.phone.trim() || null,
+        address: form.address.trim() || null,
+        company_name: form.company_name.trim() || null,
+        notes: form.notes.trim() || null,
+      };
+      const res = isEdit
+        ? await updateCustomer(customer.id, payload)
+        : await createCustomer(payload);
+      if (res.success) { toast.success(isEdit ? 'Customer updated' : 'Customer added'); onSaved(); }
+      else toast.error(res.error || 'Failed to save customer');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const footer = (
+    <>
+      <button className="module-btn module-btn-ghost" onClick={onClose} disabled={busy}>Cancel</button>
+      <button className="module-btn module-btn-primary" onClick={submit} disabled={busy} form="customer-form">
+        {busy ? 'Saving…' : (isEdit ? 'Save' : 'Add Customer')}
+      </button>
+    </>
+  );
+
+  return (
+    <Modal isOpen onClose={onClose} title={isEdit ? `Edit — ${customer.full_name}` : 'Add Customer'} footer={footer} size="md">
+      <form id="customer-form" className="module-form" onSubmit={submit}>
+        <label className="module-field">
+          <span>Full Name *</span>
+          <input value={form.full_name} onChange={(e) => set('full_name', e.target.value)} placeholder="e.g. Ali Khan" required />
+        </label>
+        <div className="module-field-row">
+          <label className="module-field">
+            <span>Email</span>
+            <input type="email" value={form.email} onChange={(e) => set('email', e.target.value)} placeholder="optional" />
+          </label>
+          <label className="module-field">
+            <span>Phone</span>
+            <input value={form.phone} onChange={(e) => set('phone', e.target.value)} placeholder="optional" />
+          </label>
+        </div>
+        <div className="module-field-row">
+          <label className="module-field">
+            <span>Company</span>
+            <input value={form.company_name} onChange={(e) => set('company_name', e.target.value)} placeholder="optional" />
+          </label>
+          <label className="module-field">
+            <span>Address</span>
+            <input value={form.address} onChange={(e) => set('address', e.target.value)} placeholder="optional" />
+          </label>
+        </div>
+        <label className="module-field">
+          <span>Notes</span>
+          <textarea rows={2} value={form.notes} onChange={(e) => set('notes', e.target.value)} placeholder="optional" />
+        </label>
+      </form>
+    </Modal>
   );
 }

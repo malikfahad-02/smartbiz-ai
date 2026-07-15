@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Settings, X, ShieldCheck, CalendarOff, User, KeyRound, Info,
-  CheckCircle, AlertCircle, Building2, GraduationCap, CalendarDays, Brain,
+  CheckCircle, AlertCircle, Building2, GraduationCap, CalendarDays, Brain, Sparkles,
 } from 'lucide-react';
 import { authHeaders } from '@/services/api';
 
@@ -24,6 +25,9 @@ const TEAM_MEMBERS = [
 ];
 const SUPERVISOR = { name: "Ma'am Gul-e-Laraib", title: 'Academic Supervisor' };
 
+const ROLE_OPTIONS = ['Admin', 'Manager', 'Cashier', 'Accountant'];
+const VALID_ROLES = new Set(ROLE_OPTIONS);
+
 // ═════════════════════════════════════════════════════════════════════════════
 // SettingsSidebar
 // Props:
@@ -35,6 +39,9 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
   const [activeTab,      setActiveTab]      = useState('login_requests');
   const [pendingUsers,   setPendingUsers]   = useState([]);
   const [approvedLeaves, setApprovedLeaves] = useState([]);
+  const [activeUsers,    setActiveUsers]    = useState([]);
+  // Per-pending-user selected role (defaults to their requested role).
+  const [roleSel,        setRoleSel]        = useState({});
   const [profileForm,    setProfileForm]    = useState({
     name:  currentUser?.name  ?? '',
     email: currentUser?.email ?? '',
@@ -47,6 +54,17 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
   const [feedback, setFeedback] = useState('');
   const [loading,  setLoading]  = useState(false);
   const sidebarRef = useRef(null);
+  const navigate = useNavigate();
+
+  // Replay the first-login product tour. Clears the localStorage key (so it also
+  // survives a refresh), closes settings, and signals the dashboard to show it.
+  const handleTakeTour = () => {
+    const uid = currentUser?.id ?? currentUser?.user_id;
+    if (uid) localStorage.removeItem(`smartbiz_onboarding_done_${uid}`);
+    onClose();
+    navigate('/app');
+    window.dispatchEvent(new CustomEvent('smartbiz:start-tour'));
+  };
 
   // Sync profileForm when currentUser changes (e.g. after login)
   useEffect(() => {
@@ -95,7 +113,7 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
   useEffect(() => {
     if (!isOpen) return;
     setFeedback('');
-    if (activeTab === 'login_requests') fetchPendingUsers();
+    if (activeTab === 'login_requests') { fetchPendingUsers(); fetchActiveUsers(); }
     if (activeTab === 'leaves')         fetchApprovedLeaves();
   }, [activeTab, isOpen]);
 
@@ -104,9 +122,30 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
     try {
       const res  = await fetch(`${API}/api/admin/pending-users`, { headers: authHeaders() });
       const json = await res.json();
-      setPendingUsers(Array.isArray(json.data) ? json.data : []);
+      const list = Array.isArray(json.data) ? json.data : [];
+      setPendingUsers(list);
+      // Seed each pending row's role dropdown with the requested role (or Cashier).
+      setRoleSel((prev) => {
+        const next = { ...prev };
+        for (const u of list) {
+          if (next[u.id] === undefined) next[u.id] = VALID_ROLES.has(u.role) ? u.role : 'Cashier';
+        }
+        return next;
+      });
     } catch (err) {
       console.error('[SettingsSidebar] fetchPendingUsers failed:', err);
+    }
+  };
+
+  const fetchActiveUsers = async () => {
+    try {
+      // Reuse the Admin-only /api/data/users read (hashed_password is stripped server-side).
+      const res  = await fetch(`${API}/api/data/users`, { headers: authHeaders() });
+      const json = await res.json();
+      const list = Array.isArray(json.data) ? json.data : [];
+      setActiveUsers(list.filter((u) => u.is_approved));
+    } catch (err) {
+      console.error('[SettingsSidebar] fetchActiveUsers failed:', err);
     }
   };
 
@@ -124,16 +163,50 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
     try {
       const res  = await fetch(`${API}/api/admin/approve-user/${userId}`, { method: 'POST', headers: authHeaders() });
       const json = await res.json();
-      if (json.success) {
-        // Optimistic removal — no re-fetch needed
-        setPendingUsers((prev) => prev.filter((u) => u.id !== userId));
-        setFeedback(`SUCCESS: ${json.data?.message || 'User approved.'}`);
-      } else {
+      if (!json.success) {
         setFeedback(`ERROR: ${json.detail || 'Failed to approve user.'}`);
+        return;
+      }
+      // Then assign the selected role (defaults to the requested role).
+      const chosen = roleSel[userId] || 'Cashier';
+      const roleRes = await fetch(`${API}/api/admin/users/${userId}/role`, {
+        method: 'PATCH',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: chosen }),
+      });
+      const roleJson = await roleRes.json();
+      setPendingUsers((prev) => prev.filter((u) => u.id !== userId));
+      fetchActiveUsers();
+      if (roleJson.success) {
+        setFeedback(`SUCCESS: User approved as ${chosen}.`);
+      } else {
+        setFeedback(`SUCCESS: User approved (role assignment failed — defaulted to Cashier).`);
       }
     } catch (err) {
       console.error('[SettingsSidebar] handleApprove failed:', err);
       setFeedback('ERROR: Failed to approve user. Try again.');
+    }
+  };
+
+  const handleChangeRole = async (userId, newRole, name, oldRole) => {
+    if (newRole === oldRole) return;
+    if (!window.confirm(`Change ${name}'s role from ${oldRole} to ${newRole}?`)) return;
+    try {
+      const res  = await fetch(`${API}/api/admin/users/${userId}/role`, {
+        method: 'PATCH',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: newRole }),
+      });
+      const json = await res.json();
+      if (json.success) {
+        setActiveUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, role: newRole } : u)));
+        setFeedback(`SUCCESS: ${name}'s role changed to ${newRole}. (Takes effect on their next login.)`);
+      } else {
+        setFeedback(`ERROR: ${json.detail || 'Failed to change role.'}`);
+      }
+    } catch (err) {
+      console.error('[SettingsSidebar] handleChangeRole failed:', err);
+      setFeedback('ERROR: Failed to change role. Try again.');
     }
   };
 
@@ -339,23 +412,70 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-[#f1f5f9] truncate">{user.name}</p>
                         <p className="text-xs text-[#94a3b8] truncate">{user.email}</p>
-                        {user.department && (
-                          <p className="text-xs text-[#475569] mt-0.5">{user.department}</p>
-                        )}
+                        <p className="text-xs text-[#475569] mt-0.5">
+                          {user.department || '—'} · requested <span className="text-[#94a3b8]">{user.role || 'Cashier'}</span>
+                        </p>
                         {user.created_at && (
                           <p className="text-xs text-[#475569] mt-0.5">
                             {new Date(user.created_at).toLocaleDateString()}
                           </p>
                         )}
                       </div>
-                      <button
-                        onClick={() => handleApprove(user.id)}
-                        className="shrink-0 ml-3 px-3 py-1.5 bg-[#10b981] hover:bg-[#059669] text-white text-xs font-bold rounded-lg transition-colors duration-150"
-                      >
-                        Approve
-                      </button>
+                      <div className="shrink-0 ml-3 flex flex-col gap-1.5 items-stretch">
+                        <select
+                          value={roleSel[user.id] || 'Cashier'}
+                          onChange={(e) => setRoleSel((prev) => ({ ...prev, [user.id]: e.target.value }))}
+                          className="bg-[#0f172a] text-[#f1f5f9] text-xs rounded-md border border-white/[0.12] px-2 py-1"
+                        >
+                          {ROLE_OPTIONS.map((r) => <option key={r} value={r}>{r}</option>)}
+                        </select>
+                        <button
+                          onClick={() => handleApprove(user.id)}
+                          className="px-3 py-1.5 bg-[#10b981] hover:bg-[#059669] text-white text-xs font-bold rounded-lg transition-colors duration-150"
+                        >
+                          Approve
+                        </button>
+                      </div>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {/* ── Active Users ── */}
+              <h3 className="text-sm font-bold text-[#f1f5f9] mt-6 mb-3">Active Users</h3>
+              {activeUsers.length === 0 ? (
+                <p className="text-sm text-[#475569]">No active users yet.</p>
+              ) : (
+                <div className="space-y-2">
+                  {activeUsers.map((u) => {
+                    const isSelf = String(u.id) === String(currentUser?.id || currentUser?.user_id);
+                    return (
+                      <div
+                        key={u.id}
+                        className="flex items-center justify-between p-3 bg-[#1e293b] rounded-lg border border-white/[0.08]"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-[#f1f5f9] truncate">
+                            {u.name}{isSelf && <span className="text-[#475569] font-normal"> (you)</span>}
+                          </p>
+                          <p className="text-xs text-[#94a3b8] truncate">{u.email}</p>
+                          <p className="text-xs text-[#475569] mt-0.5">
+                            {u.department || '—'}
+                            {u.created_at && ` · ${new Date(u.created_at).toLocaleDateString()}`}
+                          </p>
+                        </div>
+                        <select
+                          value={u.role || 'Cashier'}
+                          disabled={isSelf}
+                          onChange={(e) => handleChangeRole(u.id, e.target.value, u.name, u.role || 'Cashier')}
+                          className="shrink-0 ml-3 bg-[#0f172a] text-[#f1f5f9] text-xs rounded-md border border-white/[0.12] px-2 py-1 disabled:opacity-50 disabled:cursor-not-allowed"
+                          title={isSelf ? 'You cannot change your own role' : 'Change role'}
+                        >
+                          {ROLE_OPTIONS.map((r) => <option key={r} value={r}>{r}</option>)}
+                        </select>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -518,6 +638,16 @@ export default function SettingsSidebar({ isOpen, onClose, currentUser }) {
                   Enterprise Resource Planning System
                 </p>
               </div>
+
+              {/* Replay the onboarding walkthrough */}
+              <button
+                onClick={handleTakeTour}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-bold text-white transition-colors duration-150"
+                style={{ background: '#534AB7' }}
+              >
+                <Sparkles className="w-4 h-4" />
+                Take the product tour
+              </button>
 
               <p className="text-xs text-[#94a3b8] leading-relaxed">
                 The purpose of this project proposal is to present the idea of SmartBiz AI,

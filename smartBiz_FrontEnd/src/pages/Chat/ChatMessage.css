@@ -220,3 +220,128 @@
   font-weight: 500;
   line-height: 1.5;
 }
+
+/* ─── Thumbs-down feedback ──────────────────────────────────────────────── */
+.chat-feedback {
+  margin-top: 4px;
+}
+
+/* Hidden by default; revealed when the surrounding message content is hovered. */
+.chat-feedback-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border: none;
+  background: transparent;
+  color: #666;
+  opacity: 0;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: opacity 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+.chat-msg-content:hover .chat-feedback-btn {
+  opacity: 1;
+}
+.chat-feedback-btn:hover {
+  color: #F09595;
+  transform: scale(1.1);
+}
+.chat-feedback-btn:focus-visible {
+  opacity: 1;
+  outline: 2px solid rgba(240, 149, 149, 0.5);
+  outline-offset: 1px;
+}
+
+.chat-feedback-flagged {
+  margin-top: 6px;
+  font-size: 0.72rem;
+  color: #888780;
+  user-select: none;
+}
+
+/* Inline panel — smooth max-height reveal (no modal). */
+.chat-feedback-panel {
+  max-height: 0;
+  overflow: hidden;
+  transition: max-height 0.25s ease;
+}
+.chat-feedback-panel.open {
+  max-height: 420px;
+  margin-top: 8px;
+}
+
+.chat-feedback-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #e0dff5;
+  margin-bottom: 8px;
+}
+.chat-feedback-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.chat-feedback-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: #c9c7e0;
+  cursor: pointer;
+  line-height: 1.35;
+}
+.chat-feedback-option input {
+  margin-top: 2px;
+  accent-color: #534AB7;
+  cursor: pointer;
+}
+.chat-feedback-comment {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 52px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #16162a;
+  color: #e0dff5;
+  font-size: 0.82rem;
+  outline: none;
+  margin-bottom: 10px;
+}
+.chat-feedback-actions {
+  display: flex;
+  gap: 8px;
+}
+.chat-feedback-submit {
+  padding: 6px 14px;
+  border: none;
+  border-radius: 7px;
+  background: #534AB7;
+  color: #fff;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.chat-feedback-submit:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.chat-feedback-cancel {
+  padding: 6px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 7px;
+  background: transparent;
+  color: #888780;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.chat-feedback-thanks {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #5DCAA5;
+  padding: 6px 0;
+}
