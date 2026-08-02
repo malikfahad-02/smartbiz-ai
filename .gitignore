@@ -90,6 +90,14 @@ receipt_ocr/.experiments.log
 *.so
 .env.production
 receipt_ocr/.env
+
+# Vercel deploy: this file holds only the PUBLIC backend URL (no secrets), so it
+# is committed on purpose — the negation must come AFTER the .env.production rule.
+!smartBiz_FrontEnd/.env.production
+
+# Never commit local-only overrides (may contain real values)
+smartBiz_FrontEnd/.env.local
+smartBiz_FrontEnd/.env.*.local
 smartBiz_FrontEnd/node_modules/
 smartBiz_FrontEnd/dist/
 smartBiz_FrontEnd/.vite/

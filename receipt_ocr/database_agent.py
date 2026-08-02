@@ -741,10 +741,18 @@ class AIFeedback(SQLModel, table=True):
 # `echo=False` in production; flip to True during debugging.
 # ═══════════════════════════════════════════════════════════════════════════════
 
-DATABASE_URL: str = os.getenv(
+# Managed Postgres (Railway/Render/Heroku) hands out a "postgres://" URL, but
+# SQLAlchemy needs the explicit "postgresql+psycopg2://" dialect — normalize here.
+_RAW_DB_URL: str = os.getenv(
     "DATABASE_URL",
     "postgresql+psycopg2://postgres:1234@localhost:5432/smartbiz_ai",
 )
+if _RAW_DB_URL.startswith("postgres://"):
+    DATABASE_URL = _RAW_DB_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+elif _RAW_DB_URL.startswith("postgresql://") and "+psycopg2" not in _RAW_DB_URL:
+    DATABASE_URL = _RAW_DB_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
+else:
+    DATABASE_URL = _RAW_DB_URL
 
 engine = create_engine(
     DATABASE_URL,
@@ -755,6 +763,15 @@ engine = create_engine(
     pool_recycle=1800,    # recycle connections after 30 min (prevents stale conn)
     pool_pre_ping=True,   # verify connections are alive before using them — critical
                           # on Windows where idle PostgreSQL connections get dropped
+    # TCP keepalives so idle cloud connections aren't silently dropped by the
+    # provider's proxy (libpq params; only valid for a real PostgreSQL driver).
+    connect_args={
+        "connect_timeout": 10,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+    } if "postgresql" in DATABASE_URL else {},
 )
 
 

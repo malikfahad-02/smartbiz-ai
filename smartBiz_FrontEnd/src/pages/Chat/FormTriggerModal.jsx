@@ -228,7 +228,7 @@ export default function FormTriggerModal({ form, prefilledData = {}, onClose }) 
         target_table: config.table,
         data,
       };
-      const res = await fetch('http://localhost:8000/api/execute-action', {
+      const res = await fetch(`${import.meta.env.VITE_API_BASE || 'http://localhost:8000'}/api/execute-action`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),

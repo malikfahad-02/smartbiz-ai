@@ -109,27 +109,32 @@ async def _warm_up_models() -> None:
     except Exception as exc:  # noqa: BLE001
         _w.warning("warmup: embedding model warm-up failed — %s", exc)
 
-    # 2. Ping Ollama to load Qwen weights into GPU/RAM (empty prompt = load only).
-    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-    ollama_base = ollama_url.replace("/v1", "")
-    model = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
-    try:
-        async with _httpx.AsyncClient() as client:
-            await client.post(
-                f"{ollama_base}/api/generate",
-                json={
-                    "model": model,
-                    "prompt": "",          # empty prompt = just load weights
-                    "keep_alive": "10m",   # keep model in memory for 10 min
-                },
-                timeout=120.0,             # allow full load time
+    # 2. Ping Ollama to load Qwen weights (local only). On cloud (Railway) the
+    #    provider is Groq (USE_LOCAL_LLM=false) and there is no Ollama — skip it.
+    _use_local = os.environ.get("USE_LOCAL_LLM", "false").lower() == "true"
+    if _use_local:
+        ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+        ollama_base = ollama_url.replace("/v1", "")
+        model = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
+        try:
+            async with _httpx.AsyncClient() as client:
+                await client.post(
+                    f"{ollama_base}/api/generate",
+                    json={
+                        "model": model,
+                        "prompt": "",          # empty prompt = just load weights
+                        "keep_alive": "10m",   # keep model in memory for 10 min
+                    },
+                    timeout=120.0,             # allow full load time
+                )
+            _w.info("warmup: Ollama model '%s' loaded into memory OK", model)
+        except Exception as exc:  # noqa: BLE001
+            _w.warning(
+                "warmup: Ollama warm-up failed (%s) — first chat request will be slow",
+                exc,
             )
-        _w.info("warmup: Ollama model '%s' loaded into memory OK", model)
-    except Exception as exc:  # noqa: BLE001
-        _w.warning(
-            "warmup: Ollama warm-up failed (%s) — first chat request will be slow",
-            exc,
-        )
+    else:
+        _w.info("warmup: USE_LOCAL_LLM=false — skipping Ollama warmup (using Groq)")
 
 
 @asynccontextmanager
@@ -266,16 +271,25 @@ app = FastAPI(
 # CORS - allow React dev server
 # ============================================================================
 
+# Allowed origins: local dev + the deployed Vercel frontend. FRONTEND_URL is set
+# in the Railway dashboard (e.g. https://smartbiz-ai.vercel.app); allow_origin_regex
+# additionally permits every Vercel preview deployment (*.vercel.app).
+_FRONTEND_URL = os.environ.get("FRONTEND_URL", "")
+_ALLOWED_ORIGINS = [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+    "http://127.0.0.1:3000",
+]
+if _FRONTEND_URL:
+    _ALLOWED_ORIGINS.append(_FRONTEND_URL)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:5174",
-        "http://127.0.0.1:5174",
-        "http://127.0.0.1:3000",
-    ],
+    allow_origins=_ALLOWED_ORIGINS,
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
