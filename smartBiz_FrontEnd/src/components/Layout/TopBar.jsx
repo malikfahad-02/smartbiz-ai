@@ -42,7 +42,7 @@ export default function TopBar({ onMenuClick }) {
   // the databaseUpdated event listener.
   const fetchAlerts = async () => {
     try {
-      const res = await fetch('http://localhost:8000/api/inventory/alerts', { headers: authHeaders() });
+      const res = await fetch(`${import.meta.env.VITE_API_BASE || 'http://localhost:8000'}/api/inventory/alerts`, { headers: authHeaders() });
       const data = await res.json();
       // unified schema: [{ type, message, severity }]
       setAlerts(Array.isArray(data.alerts) ? data.alerts : []);
