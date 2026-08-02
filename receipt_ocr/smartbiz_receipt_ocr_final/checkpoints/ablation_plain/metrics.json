@@ -1,0 +1,41 @@
+{
+  "validation": {
+    "eval_loss": 0.11972489953041077,
+    "eval_precision": 0.9754237288135593,
+    "eval_recall": 0.9846022241231822,
+    "eval_f1": 0.9799914857386123,
+    "eval_accuracy": 0.9789569990850869,
+    "eval_runtime": 14.3117,
+    "eval_samples_per_second": 6.987,
+    "eval_steps_per_second": 3.494,
+    "epoch": 12.0
+  },
+  "test": {
+    "eval_loss": 0.11363639682531357,
+    "eval_precision": 0.9732142857142857,
+    "eval_recall": 0.9779771615008157,
+    "eval_f1": 0.9755899104963384,
+    "eval_accuracy": 0.9804753820033956,
+    "eval_runtime": 14.7362,
+    "eval_samples_per_second": 6.786,
+    "eval_steps_per_second": 3.393,
+    "epoch": 12.0
+  },
+  "config": {
+    "epochs_trained": 12.0,
+    "optimizer_steps": 1200,
+    "label_smoothing": 0.0,
+    "learning_rate": 3e-05,
+    "weight_decay": 0.05,
+    "bbox_jitter": 5,
+    "text_noise_prob": 0.05,
+    "augmentation": false,
+    "class_weights": false,
+    "fp16": true,
+    "effective_batch_size": 8,
+    "lr_scheduler": "cosine_with_restarts",
+    "early_stopping_patience": 3,
+    "wall_clock_seconds": 3130.2,
+    "experiment_key": "plain"
+  }
+}

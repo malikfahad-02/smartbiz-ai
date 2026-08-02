@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 from fastapi import HTTPException
@@ -116,10 +116,19 @@ def get_batch_by_id(batch_id: int) -> dict:
 
 def get_production_kpis() -> dict:
     """Header KPIs for the Production page."""
-    now = local_now()
-    today_start = datetime(now.year, now.month, now.day)
-    week_ago = now - __import__("datetime").timedelta(days=7)
+    # `finished_at` is written via local_now() into a naive TIMESTAMP column, so it
+    # reads back as naive local time. Build naive-local thresholds and defensively
+    # strip any tzinfo from the DB values, so a naive datetime is never compared to
+    # an aware one — which raised "can't compare offset-naive and offset-aware
+    # datetimes". (local_now() is local +5, so UTC-based thresholds would be wrong.)
+    now = local_now().replace(tzinfo=None)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_ago = now - timedelta(days=7)
     today = now.date()
+
+    def _naive(dt: datetime) -> datetime:
+        """Drop tzinfo so naive DB datetimes never mix with aware ones."""
+        return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
 
     with get_session() as session:
         batches = session.exec(select(ProductionBatch)).all()
@@ -127,11 +136,11 @@ def get_production_kpis() -> dict:
     active = sum(1 for b in batches if b.status in _ACTIVE_STATUSES)
     finished_today = sum(
         1 for b in batches
-        if b.status == "FINISHED" and b.finished_at and b.finished_at >= today_start
+        if b.status == "FINISHED" and b.finished_at and _naive(b.finished_at) >= today_start
     )
     units_week = sum(
         b.quantity_to_produce for b in batches
-        if b.status == "FINISHED" and b.finished_at and b.finished_at >= week_ago
+        if b.status == "FINISHED" and b.finished_at and _naive(b.finished_at) >= week_ago
     )
     overdue = sum(
         1 for b in batches

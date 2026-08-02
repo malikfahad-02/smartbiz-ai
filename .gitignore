@@ -69,3 +69,35 @@ dist/
 *.swo
 .DS_Store
 Thumbs.db
+
+# Receipt OCR generated artifacts
+receipt_ocr/.cord_cache/
+receipt_ocr/.smoke_model/
+receipt_ocr/smartbiz_lilt_model_cord/
+receipt_ocr/smartbiz_layoutlmv3_model_cord*/
+receipt_ocr/.ocr_cache/
+receipt_ocr/.eval_*.json
+receipt_ocr/.ocr_wer_*.json
+receipt_ocr/*.log
+receipt_ocr/.ocr_cache_*/
+receipt_ocr/.r3_*.log
+receipt_ocr/.r4_*.log
+receipt_ocr/.run_round3.sh
+receipt_ocr/.run_round4.sh
+receipt_ocr/.experiments.log
+
+# ─── Added for launcher / GitHub deploy ──────────────────────────────────────
+*.so
+.env.production
+receipt_ocr/.env
+smartBiz_FrontEnd/node_modules/
+smartBiz_FrontEnd/dist/
+smartBiz_FrontEnd/.vite/
+npm-debug.log*
+yarn-error.log*
+receipt_ocr/static/invoices/
+receipt_ocr/static/reports/
+*.pdf
+desktop.ini
+*.gguf
+models/

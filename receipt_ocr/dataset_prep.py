@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -110,27 +111,119 @@ def _quad_to_bbox(quad: Dict[str, Any], width: int, height: int) -> Optional[Lis
     return normalize_bbox([min(xs), min(ys), max(xs), max(ys)], width, height)
 
 
+# ---------------------------------------------------------------------------
+# CORD category → NER entity mapping
+# ---------------------------------------------------------------------------
+# WHY THIS IS AN EXACT-MATCH DICT AND NOT A SUBSTRING CASCADE:
+#
+# The previous implementation tested substrings in priority order, ending with
+# `if "price" in c: return "TOTAL_PRICE"`. That single line collapsed
+#     menu.price, sub_total.subtotal_price, sub_total.tax_price,
+#     total.total_price, total.cashprice, total.changeprice
+# into ONE tag. Line items and summary rows therefore carried identical labels
+# in the training data, so no model trained on it could ever separate them —
+# which is the upstream cause of the "50,000 receipt reported as 145,455" bug.
+# The cascade also routed `void_menu.nm` to PRODUCT_NAME via its ".nm" test,
+# teaching the model that voided items are ordinary products.
+#
+# Exact keys on the full dotted category make every decision explicit and make
+# an unrecognised field loud (see _CATEGORY_MAP_MISSES) instead of silently
+# landing in whichever branch matched first.
+#
+# NOTE ON COVERAGE: CORD's ontology covers line items, sub-totals and totals —
+# it has NO store-name or date fields. STORE_NAME and DATE therefore still come
+# from the Kaggle CVAT annotations and, at inference time, from
+# robust_inference._extract_header_heuristic.
+_CORD_CATEGORY_MAP: Dict[str, str] = {
+    # ---- line items ----
+    # NOTE: CORD spells sub-item fields with a DOT ("menu.sub.nm"), not an
+    # underscore. Verified against naver-clova-ix/cord-v2, which yields exactly
+    # 29 distinct categories across its 1000 receipts.
+    "menu.nm":               "PRODUCT_NAME",
+    "menu.sub.nm":           "PRODUCT_NAME",
+    "menu.cnt":              "QUANTITY",
+    "menu.sub.cnt":          "QUANTITY",
+    "menu.unitprice":        "UNIT_PRICE",
+    "menu.sub.unitprice":    "UNIT_PRICE",
+    "menu.price":            "ITEM_TOTAL",
+    "menu.sub.price":        "ITEM_TOTAL",
+    "menu.itemsubtotal":     "ITEM_TOTAL",
+    # ---- receipt-level subtotal block ----
+    "sub_total.subtotal_price": "SUBTOTAL",
+    "sub_total.tax_price":      "TAX",
+    "sub_total.service_price":  "SERVICE_CHARGE",
+    "sub_total.othersvc_price": "SERVICE_CHARGE",
+    # ---- receipt-level total block ----
+    "total.total_price":      "GRAND_TOTAL",
+    "total.cashprice":        "CASH",
+    "total.creditcardprice":  "CASH",   # payment tendered, same role as cash
+    "total.emoneyprice":      "CASH",
+    "total.changeprice":      "CHANGE",
+    # ---- header (not present in CORD; from Kaggle CVAT / other sources) ----
+    "store_name": "STORE_NAME",
+    "date":       "DATE",
+}
+
+# Categories deliberately mapped to O, listed explicitly so they are understood
+# as decisions rather than oversights.
+_CORD_CATEGORY_IGNORED: frozenset = frozenset({
+    "void_menu.nm",            # voided items must NOT train as products
+    "void_menu.price",
+    "menu.discountprice",      # per-item discount, not the line total
+    "menu.etc",
+    "menu.num",                # item code / SKU, not a quantity
+    "menu.vatyn",
+    "sub_total.discount_price",
+    "sub_total.etc",
+    "total.menutype_cnt",      # count of distinct menu types, not item qty
+    "total.menuqty_cnt",
+    "total.total_etc",
+})
+
+# Every category string seen that matched neither table, for one-time reporting.
+_CATEGORY_MAP_MISSES: "Counter[str]" = Counter()
+_CATEGORY_MAP_HITS: "Counter[str]" = Counter()
+
+
 def _map_category_to_entity(category: str) -> str:
-    c = (category or "").lower()
+    """Map a CORD/receipt field category to an NER entity name.
 
-    if "date" in c:
-        return "DATE"
-    if any(k in c for k in ("store", "merchant", "seller", "company", "vendor")):
-        return "STORE_NAME"
+    Returns "O" for ignored or unrecognised categories. Unrecognised ones are
+    tallied in _CATEGORY_MAP_MISSES; call report_category_mapping() after
+    loading a dataset to see them.
+    """
+    c = (category or "").lower().strip()
+    if not c:
+        return "O"
 
-    if "unitprice" in c:
-        return "UNIT_PRICE"
+    entity = _CORD_CATEGORY_MAP.get(c)
+    if entity is not None:
+        _CATEGORY_MAP_HITS[c] += 1
+        return entity
 
-    if any(k in c for k in (".nm", "_nm", "item", "product", "menu.nm", "menu.sub_nm")):
-        return "PRODUCT_NAME"
+    if c in _CORD_CATEGORY_IGNORED:
+        _CATEGORY_MAP_HITS[c] += 1
+        return "O"
 
-    if any(k in c for k in ("qty", "cnt", ".num", "_num", "quantity")):
-        return "QUANTITY"
-
-    if "price" in c:
-        return "TOTAL_PRICE"
-
+    _CATEGORY_MAP_MISSES[c] += 1
     return "O"
+
+
+def report_category_mapping() -> None:
+    """Print how every observed category was mapped. Makes silent drops visible."""
+    # ASCII only in printed output — Windows consoles default to cp1252 and
+    # raise UnicodeEncodeError on arrows/emoji.
+    print("\n[dataset_prep] Category -> entity mapping actually exercised:")
+    for cat, n in sorted(_CATEGORY_MAP_HITS.items()):
+        target = _CORD_CATEGORY_MAP.get(cat) or "O (ignored)"
+        print(f"    {cat:28s} -> {target:16s} ({n} words)")
+    if _CATEGORY_MAP_MISSES:
+        print("\n[dataset_prep] WARNING - categories with NO mapping rule (all became O):")
+        for cat, n in sorted(_CATEGORY_MAP_MISSES.items(), key=lambda kv: -kv[1]):
+            print(f"    {cat:32s} -> O  ({n} words)  <-- add to _CORD_CATEGORY_MAP or _CORD_CATEGORY_IGNORED")
+    else:
+        print("[dataset_prep] All observed categories had an explicit rule.")
+    print()
 
 
 def _extract_tokens_from_valid_line(payload: Dict[str, Any], width: int, height: int) -> List[Dict[str, Any]]:
@@ -574,6 +667,159 @@ def build_kaggle_dataset(base_dir: str) -> "Dataset":
     if not examples:
         print("[WARN] build_kaggle_dataset: no examples parsed — returning empty Dataset.")
     return Dataset.from_list(examples)
+
+
+# ---------------------------------------------------------------------------
+# CORD dataset integration (naver-clova-ix/cord-v2)
+# ---------------------------------------------------------------------------
+# CORD — Consolidated Receipt Dataset for Post-OCR Parsing (Park et al.,
+# NeurIPS 2019 Document Intelligence Workshop).
+#
+# HF schema (verified at load time by _cord_assert_schema, not assumed):
+#   image:        PIL.Image
+#   ground_truth: str  — JSON with keys gt_parse / meta / valid_line / roi
+#
+# valid_line[i] = {"words": [{"quad": {x1..y4}, "text": str, ...}],
+#                  "category": "menu.nm" | "total.total_price" | ...,
+#                  "group_id": int}
+#
+# This is the SAME structure _extract_tokens_from_valid_line already parses for
+# the local-directory path, so conversion reuses it rather than duplicating the
+# quad→bbox and BIO-tagging logic.
+
+CORD_DATASET_ID = "naver-clova-ix/cord-v2"
+
+# HF split name → the split name this repo's DatasetDict uses.
+_CORD_SPLIT_ALIASES = {
+    "train": "train",
+    "validation": "validation",
+    "dev": "validation",
+    "test": "test",
+}
+
+
+def _cord_assert_schema(hf_split, split_name: str) -> None:
+    """Fail loudly if the mirror's schema is not what the converter expects."""
+    cols = hf_split.column_names
+    missing = [c for c in ("image", "ground_truth") if c not in cols]
+    if missing:
+        raise ValueError(
+            f"CORD split '{split_name}' is missing column(s) {missing}. "
+            f"Found columns: {cols}. The mirror's layout has changed — inspect "
+            f"it before trusting the conversion."
+        )
+    probe = json.loads(hf_split[0]["ground_truth"])
+    if "valid_line" not in probe:
+        raise ValueError(
+            f"CORD split '{split_name}': ground_truth has keys {list(probe.keys())} "
+            f"but no 'valid_line'. Word-level OCR + category data is required."
+        )
+
+
+def build_cord_dataset(
+    cache_dir: str = "./.cord_cache",
+    dataset_id: str = CORD_DATASET_ID,
+    max_samples_per_split: Optional[int] = None,
+) -> DatasetDict:
+    """Load CORD and convert it to this repo's internal example contract.
+
+    Each produced example matches ``load_split()`` output exactly::
+
+        {"id": str, "image_path": str,
+         "tokens": List[str],
+         "bboxes": List[[x0, y0, x1, y1]],   # normalized 0-1000
+         "ner_tags": List[str]}              # IOB2: first word of a field B-,
+                                             # continuations I-, else O
+
+    CORD's official train/validation/test split is preserved — it is NOT
+    re-split here, so results stay comparable with published CORD numbers.
+
+    Images are materialised to ``cache_dir`` because the rest of this pipeline
+    (``prepare_for_layoutlm*``) opens images by path, while HF yields in-memory
+    PIL objects. Existing files are reused, so reruns are cheap.
+
+    Args:
+        max_samples_per_split: Cap per split, for smoke tests. None = all.
+    """
+    from datasets import load_dataset
+
+    cache_root = Path(cache_dir)
+    cache_root.mkdir(parents=True, exist_ok=True)
+
+    print(f"[dataset_prep] Loading CORD from '{dataset_id}' ...")
+    raw = load_dataset(dataset_id)
+
+    splits: Dict[str, List[Dict[str, Any]]] = {"train": [], "validation": [], "test": []}
+
+    for hf_split_name in raw.keys():
+        hf_split_name = str(hf_split_name)  # DatasetDict keys are plain strings; str() satisfies str|NamedSplit
+        target = _CORD_SPLIT_ALIASES.get(hf_split_name)
+        if target is None:
+            print(f"[dataset_prep] CORD: ignoring unrecognised split '{hf_split_name}'")
+            continue
+
+        hf_split = raw[hf_split_name]
+        _cord_assert_schema(hf_split, hf_split_name)
+
+        split_dir = cache_root / target
+        split_dir.mkdir(parents=True, exist_ok=True)
+
+        n = len(hf_split)
+        if max_samples_per_split is not None:
+            n = min(n, max_samples_per_split)
+
+        kept = 0
+        skipped_no_tokens = 0
+        for idx in range(n):
+            try:
+                example = hf_split[idx]
+                image = example["image"]
+                if image.mode != "RGB":
+                    image = image.convert("RGB")
+                width, height = image.size
+
+                image_path = split_dir / f"{target}_{idx:05d}.png"
+                if not image_path.exists():
+                    image.save(image_path, format="PNG")
+
+                payload = json.loads(example["ground_truth"])
+                tokens_payload = _extract_tokens_from_valid_line(payload, width, height)
+
+                words:   List[str]       = []
+                boxes:   List[List[int]] = []
+                labels:  List[str]       = []
+                for token in tokens_payload:
+                    text = token.get("text", "")
+                    bbox = token.get("bbox")
+                    if not text or bbox is None:
+                        continue
+                    words.append(text)
+                    boxes.append(bbox)
+                    labels.append(token.get("label", "O"))
+
+                if not words:
+                    skipped_no_tokens += 1
+                    continue
+
+                splits[target].append({
+                    "id":         f"cord_{target}_{idx:05d}",
+                    "image_path": str(image_path),
+                    "tokens":     words,
+                    "bboxes":     boxes,
+                    "ner_tags":   labels,
+                })
+                kept += 1
+
+            except Exception as exc:
+                print(f"[WARN] CORD {hf_split_name}[{idx}] skipped: {exc}")
+                continue
+
+        print(f"[dataset_prep] CORD {hf_split_name} -> {target}: "
+              f"kept={kept} skipped_no_tokens={skipped_no_tokens}")
+
+    return DatasetDict({
+        name: Dataset.from_list(rows) for name, rows in splits.items()
+    })
 
 
 def main() -> None:

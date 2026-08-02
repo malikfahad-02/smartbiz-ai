@@ -1,0 +1,23 @@
+{
+  "B-CASH": 0,
+  "B-CHANGE": 1,
+  "B-GRAND_TOTAL": 2,
+  "B-ITEM_TOTAL": 3,
+  "B-PRODUCT_NAME": 4,
+  "B-QUANTITY": 5,
+  "B-SERVICE_CHARGE": 6,
+  "B-SUBTOTAL": 7,
+  "B-TAX": 8,
+  "B-UNIT_PRICE": 9,
+  "I-CASH": 10,
+  "I-CHANGE": 11,
+  "I-GRAND_TOTAL": 12,
+  "I-ITEM_TOTAL": 13,
+  "I-PRODUCT_NAME": 14,
+  "I-QUANTITY": 15,
+  "I-SERVICE_CHARGE": 16,
+  "I-SUBTOTAL": 17,
+  "I-TAX": 18,
+  "I-UNIT_PRICE": 19,
+  "O": 20
+}

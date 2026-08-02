@@ -1711,11 +1711,21 @@ def execute_advanced_query(payload: dict, db_session) -> dict:
         "leaves": "leave_requests", "leave": "leave_requests",
         "clients": "customers", "profile": "users",
         "user": "users", "account": "users", "accounts": "users",
+        # SCM / production / raw-material singulars and synonyms → canonical tables
+        "vendor": "vendors", "supplier": "vendors", "suppliers": "vendors",
+        "purchase_order": "purchase_orders", "po": "purchase_orders",
+        "pos": "purchase_orders", "procurement": "purchase_orders",
+        "production": "production_batches", "batch": "production_batches",
+        "batches": "production_batches", "manufacturing": "production_batches",
+        "raw_material": "raw_materials", "materials": "raw_materials",
+        "raw": "raw_materials",
     }
     _VALID = {
         "inventory_items", "sale_records", "finance_entries",
         "hr_employees", "attendance_logs", "leave_requests", "customers", "users",
         "vendors", "purchase_orders",  # SCM tables — enable filtered SELECT (status/is_active/whatsapp_enabled)
+        "raw_materials", "production_batches",  # enable COUNT(*) for "how many raw materials / batches"
+        "batch_cost_breakdowns",  # completed-batch cost records
     }
     norm_table = raw_table.strip().lower().replace(" ", "_").replace("-", "_")
     target_table = norm_table if norm_table in _VALID else _aliases.get(norm_table, norm_table)
@@ -1734,8 +1744,20 @@ def execute_advanced_query(payload: dict, db_session) -> dict:
         "leave_requests":  "created_at",
         "customers":       "created_at",
         "users":           "created_at",
+        "vendors":               "created_at",
+        "purchase_orders":       "created_at",
+        "production_batches":    "created_at",
+        "raw_materials":         "created_at",
+        "batch_cost_breakdowns": "created_at",
     }
-    date_col = _DATE_COL_MAP.get(target_table)
+    # A caller may override the date column (e.g. count batches by finished_at, not
+    # created_at). Validated against this allowlist so it can never inject SQL.
+    _ALLOWED_DATE_COLS = {
+        "created_at", "finished_at", "received_at", "sale_date", "entry_date",
+        "joining_date", "date", "expiry_date", "deadline",
+    }
+    _ovr = (filters.get("date_col_override") or "").strip()
+    date_col = _ovr if _ovr in _ALLOWED_DATE_COLS else _DATE_COL_MAP.get(target_table)
     date_clauses: list[str] = []
     date_params: dict = {}
 
@@ -1797,17 +1819,28 @@ def execute_advanced_query(payload: dict, db_session) -> dict:
     col_filter_parts: list[str] = []
     col_filter_params: dict = {}
     for _col, _val in filters.items():
-        if _col == "date_range":
+        # date_range drives the date-clause block above; date_col_override is a
+        # meta-key consumed at date_col selection — neither is a real column filter.
+        if _col in ("date_range", "date_col_override"):
             continue
-        if not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', _col):
+        # A "<col>__ne" key means "not equal" (e.g. status__ne=RECEIVED → all
+        # non-received rows). Strip the suffix and build a negated exact match.
+        _negate = _col.endswith("__ne")
+        _base_col = _col[:-4] if _negate else _col
+        if not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', _base_col):
             continue
-        if _col in _EXACT_MATCH_COLS:
-            col_filter_parts.append(f"UPPER({target_table}.{_col}) = UPPER(:fv_{_col})")
+        _param_key = f"fv_{_col}"
+        if _negate:
+            col_filter_parts.append(
+                f"UPPER({target_table}.{_base_col}) <> UPPER(:{_param_key})"
+            )
+        elif _base_col in _EXACT_MATCH_COLS:
+            col_filter_parts.append(f"UPPER({target_table}.{_base_col}) = UPPER(:{_param_key})")
         else:
             col_filter_parts.append(
-                f"LOWER(CAST({target_table}.{_col} AS TEXT)) LIKE LOWER(:fv_{_col})"
+                f"LOWER(CAST({target_table}.{_base_col} AS TEXT)) LIKE LOWER(:{_param_key})"
             )
-        col_filter_params[f"fv_{_col}"] = str(_val)
+        col_filter_params[_param_key] = str(_val)
 
     _all_params = {**date_params, **col_filter_params}
 
@@ -1894,12 +1927,16 @@ def execute_advanced_query(payload: dict, db_session) -> dict:
             }
 
         # ── SPECIAL FILTER: below_reorder_level ──────────────────────────────
+        # Works for BOTH inventory_items and raw_materials (identical low-stock
+        # columns). Any other target falls back to inventory_items.
         if special_filter == "below_reorder_level":
+            _lt = target_table if target_table in ("inventory_items", "raw_materials") else "inventory_items"
+            _lt_label = _lt.replace("_", " ").title()
             where_parts = ["quantity <= reorder_level"] + date_clauses
             where_sql = " AND ".join(where_parts) if where_parts else "1=1"
             sql = sa_text(
-                f"SELECT item_name, quantity, reorder_level, unit_cost "
-                f"FROM inventory_items WHERE {where_sql} ORDER BY quantity ASC"
+                f"SELECT item_name, quantity, reorder_level, unit_of_measure "
+                f"FROM {_lt} WHERE {where_sql} ORDER BY quantity ASC"
             )
             with engine.connect() as conn:
                 res = conn.execute(sql, date_params)
@@ -1907,9 +1944,9 @@ def execute_advanced_query(payload: dict, db_session) -> dict:
                 rows = res.fetchall()
             if not rows:
                 return {
-                    "response": "All inventory items are above their reorder levels.",
+                    "response": f"All {_lt_label.lower()} are above their reorder levels.",
                     "table_data": {
-                        "title": "Low Stock Items",
+                        "title": f"Low Stock — {_lt_label}",
                         "columns": [c.replace("_", " ").title() for c in col_names],
                         "rows": [],
                         "summary_lines": ["No items below reorder level."],
@@ -1917,12 +1954,95 @@ def execute_advanced_query(payload: dict, db_session) -> dict:
                 }
             str_rows = [[str(c) if c is not None else "—" for c in r] for r in rows]
             return {
-                "response": f"**{len(rows)} item(s)** are below or at their reorder level.",
+                "response": f"**{len(rows)} {_lt_label.lower()} item(s)** are below or at their reorder level.",
                 "table_data": {
-                    "title": "Low Stock Items",
+                    "title": f"Low Stock — {_lt_label}",
                     "columns": [c.replace("_", " ").title() for c in col_names],
                     "rows": str_rows,
                     "summary_lines": [f"{len(rows)} item(s) need restocking."],
+                },
+            }
+
+        # ── SPECIAL FILTER: expiring_soon (inventory_items or raw_materials) ──
+        # Items with an expiry_date within the next 30 days, nearest first.
+        if special_filter == "expiring_soon":
+            _lt = target_table if target_table in ("inventory_items", "raw_materials") else "inventory_items"
+            _lt_label = _lt.replace("_", " ").title()
+            sql = sa_text(
+                f"SELECT item_name, sku, quantity, expiry_date, unit_of_measure "
+                f"FROM {_lt} "
+                f"WHERE expiry_date IS NOT NULL "
+                f"AND expiry_date <= CURRENT_DATE + INTERVAL '30 days' "
+                f"ORDER BY expiry_date ASC"
+            )
+            with engine.connect() as conn:
+                res = conn.execute(sql)
+                col_names = list(res.keys())
+                rows = res.fetchall()
+            if not rows:
+                return {
+                    "response": f"No {_lt_label.lower()} are expiring within 30 days.",
+                    "table_data": {
+                        "title": f"Expiring Soon — {_lt_label}",
+                        "columns": [c.replace("_", " ").title() for c in col_names],
+                        "rows": [],
+                        "summary_lines": ["Nothing expiring within 30 days."],
+                    },
+                }
+            str_rows = [[str(c) if c is not None else "—" for c in r] for r in rows]
+            return {
+                "response": f"**{len(rows)} {_lt_label.lower()} item(s)** expiring within 30 days.",
+                "table_data": {
+                    "title": f"Expiring Soon — {_lt_label}",
+                    "columns": [c.replace("_", " ").title() for c in col_names],
+                    "rows": str_rows,
+                    "summary_lines": [f"{len(rows)} item(s) expiring within 30 days."],
+                },
+            }
+
+        # ── SPECIAL ACTION: profit_loss (revenue − expenses) ─────────────────
+        # Checked BEFORE the action branches because the payload arrives with
+        # action=COMPUTED_AGGREGATE (so app.py routes it here), but it needs a
+        # dedicated conditional-sum query, not the generic COMPUTED_AGGREGATE path.
+        if payload.get("special_action") == "profit_loss":
+            _pnl_where = ("WHERE " + " AND ".join(date_clauses)) if date_clauses else ""
+            sql = sa_text(f"""
+                SELECT
+                    COALESCE(SUM(CASE WHEN UPPER(entry_type)='REVENUE'
+                                 THEN amount ELSE 0 END), 0) AS total_revenue,
+                    COALESCE(SUM(CASE WHEN UPPER(entry_type)='EXPENSE'
+                                 THEN amount ELSE 0 END), 0) AS total_expenses,
+                    COALESCE(SUM(CASE WHEN UPPER(entry_type)='REVENUE'
+                                 THEN amount ELSE 0 END), 0) -
+                    COALESCE(SUM(CASE WHEN UPPER(entry_type)='EXPENSE'
+                                 THEN amount ELSE 0 END), 0) AS net_profit
+                FROM finance_entries
+                {_pnl_where}
+            """)
+            with engine.connect() as conn:
+                row = conn.execute(sql, date_params).fetchone()
+            revenue  = round(float(row[0] or 0), 2)
+            expenses = round(float(row[1] or 0), 2)
+            net      = round(float(row[2] or 0), 2)
+            net_label = "Net Profit" if net >= 0 else "Net Loss"
+            net_emoji = "💰" if net >= 0 else "🔴"
+            _friendly = payload.get("friendly_intro", "Here is your financial summary.")
+            return {
+                "response": (
+                    f"{_friendly}\n\n"
+                    f"**Total Revenue:** Rs. {revenue:,.2f}\n"
+                    f"**Total Expenses:** Rs. {expenses:,.2f}\n"
+                    f"**{net_label}:** {net_emoji} Rs. {abs(net):,.2f}"
+                ),
+                "table_data": {
+                    "title": "Profit & Loss Summary",
+                    "columns": ["Metric", "Amount (Rs.)"],
+                    "rows": [
+                        ["Total Revenue",  f"{revenue:,.2f}"],
+                        ["Total Expenses", f"{expenses:,.2f}"],
+                        [net_label,        f"{abs(net):,.2f}"],
+                    ],
+                    "summary_lines": [f"{net_label}: Rs. {abs(net):,.2f}"],
                 },
             }
 
@@ -2083,28 +2203,32 @@ def execute_advanced_query(payload: dict, db_session) -> dict:
         # ── SELECT with filters (fallback) — col_filter_parts already built above ──
         all_where = (date_clauses + col_filter_parts) or ["1=1"]
         where_sql = " AND ".join(all_where)
+        _friendly_intro = payload.get("friendly_intro", "")
         sql = sa_text(
-            f"SELECT * FROM {target_table} WHERE {where_sql} ORDER BY 1 DESC LIMIT 100"
+            f"SELECT * FROM {target_table} WHERE {where_sql} ORDER BY 1 DESC LIMIT 500"
         )
         with engine.connect() as conn:
             res = conn.execute(sql, _all_params)
             col_names = list(res.keys())
             rows = res.fetchall()
         if not rows:
+            # table_data=None → app.py surfaces the route-level empty_response.
             return {
-                "response": f"No records found in `{target_table}` for the given filters.",
-                "table_data": {
-                    "title": f"{target_table.replace('_', ' ').title()} — Query Results",
-                    "columns": [c.replace("_", " ").title() for c in col_names],
-                    "rows": [],
-                    "summary_lines": ["No records found."],
-                },
+                "response": payload.get(
+                    "empty_response",
+                    f"No records found in {target_table.replace('_', ' ')} for the given filters."
+                ),
+                "table_data": None,
             }
         str_rows = [[str(c) if c is not None else "—" for c in r] for r in rows]
+        _response = (
+            (_friendly_intro + "\n\n" if _friendly_intro else "")
+            + f"**{len(rows)} record(s)** found."
+        )
         return {
-            "response": f"**{len(rows)} record(s)** found.",
+            "response": _response,
             "table_data": {
-                "title": f"{target_table.replace('_', ' ').title()} — Query Results",
+                "title": f"{target_table.replace('_', ' ').title()} — Results",
                 "columns": [c.replace("_", " ").title() for c in col_names],
                 "rows": str_rows,
                 "summary_lines": [f"Total Records: {len(rows)}"],
