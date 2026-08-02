@@ -1,0 +1,41 @@
+{
+  "validation": {
+    "eval_loss": 0.13414636254310608,
+    "eval_precision": 0.9812446717817562,
+    "eval_recall": 0.9846022241231822,
+    "eval_f1": 0.9829205807002562,
+    "eval_accuracy": 0.9771271729185728,
+    "eval_runtime": 14.8952,
+    "eval_samples_per_second": 6.714,
+    "eval_steps_per_second": 3.357,
+    "epoch": 11.0
+  },
+  "test": {
+    "eval_loss": 0.12139612436294556,
+    "eval_precision": 0.9596448748991122,
+    "eval_recall": 0.9698205546492659,
+    "eval_f1": 0.9647058823529411,
+    "eval_accuracy": 0.9741086587436333,
+    "eval_runtime": 15.2104,
+    "eval_samples_per_second": 6.574,
+    "eval_steps_per_second": 3.287,
+    "epoch": 11.0
+  },
+  "config": {
+    "epochs_trained": 11.0,
+    "optimizer_steps": 1100,
+    "label_smoothing": 0.0,
+    "learning_rate": 3e-05,
+    "weight_decay": 0.05,
+    "bbox_jitter": 5,
+    "text_noise_prob": 0.05,
+    "augmentation": true,
+    "class_weights": true,
+    "fp16": true,
+    "effective_batch_size": 8,
+    "lr_scheduler": "cosine_with_restarts",
+    "early_stopping_patience": 3,
+    "wall_clock_seconds": 2846.8,
+    "experiment_key": "seed2024"
+  }
+}

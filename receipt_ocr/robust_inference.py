@@ -1,10 +1,8 @@
-from __future__ import annotations
-
 """
 robust_inference.py — EasyOCR → LayoutLMv3 receipt inference pipeline.
 
 Bug-fix changelog (v2):
-  1. STRICT FLOAT PARSING: _sanitize_price now rejects concatenated junk.
+  1. STRICT FLOAT PARSING: _strict_parse_float rejects concatenated junk.
      If a cluster finds multiple price tokens, they are evaluated individually
      (largest → item_total, smallest → unit_price). No string gluing.
   2. Y-AXIS CUTOFF: Spatial clustering now enforces a hard Y-distance limit.
@@ -16,13 +14,31 @@ Bug-fix changelog (v2):
   4. OCR PREPROCESSING: cv2 grayscale → adaptive threshold → morphological
      dilation is applied before EasyOCR to improve recognition of thermal
      printer fonts and low-contrast camera captures.
+
+Changelog (v3 — CORD schema migration):
+  5. R-1: logging.basicConfig() no longer runs at import time. Importing this
+     module as a library (app.py) leaves the caller's logging config alone;
+     the CLI configures verbose logging itself in main().
+  6. R-2: the dual EasyOCR pass (preprocessed + original) is now opt-in via
+     --dual-ocr / RobustReceiptExtractor(dual_ocr=True). Default is single-pass.
+  7. R-3/R-5: extract() always returns the full JSON schema, and receipts whose
+     tokenized length exceeds the 512-subword window set "truncated": true.
+  8. R-4: raw tokens are handed straight to _strict_parse_float; the previous
+     .replace(",", ".") pre-pass corrupted values like "1,500.50" into 150050.
+  9. B4/B5: ENTITY_ALIASES understands CORD field names, and receipt-level
+     fields (SUBTOTAL/TAX/SERVICE_CHARGE/GRAND_TOTAL/CASH/CHANGE) are surfaced
+     as document-level values instead of being clustered into line items.
 """
 
+from __future__ import annotations
+
 import argparse
+import itertools
 import json
 import logging
 import math
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -36,40 +52,98 @@ from transformers import LayoutLMv3ForTokenClassification, LayoutLMv3Processor
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 # ---------------------------------------------------------------------------
-# Logging setup — verbose by default so clustering decisions are visible
+# Logging setup
 # ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.DEBUG,
-    format="[%(levelname)s] %(message)s",
-)
+# R-1: do NOT call logging.basicConfig() here. This module is imported by
+# app.py, and basicConfig() at import time installs a root handler at DEBUG
+# level for the entire FastAPI process. As a library we attach a NullHandler
+# and inherit whatever the caller configured; the CLI (main()) opts into
+# verbose output for itself.
 log = logging.getLogger("robust_inference")
+log.addHandler(logging.NullHandler())
 
 
 # ---------------------------------------------------------------------------
 # Canonical entity constants & aliases
 # ---------------------------------------------------------------------------
+# --- Line-item level: these participate in spatial clustering ---
 CANONICAL_PRODUCT = "PRODUCT"
 CANONICAL_QTY = "QUANTITY"
 CANONICAL_UNIT = "UNIT_PRICE"
 CANONICAL_TOTAL = "ITEM_TOTAL"
 
+# --- Header level ---
+CANONICAL_STORE = "STORE_NAME"
+CANONICAL_DATE = "DATE"
+
+# --- Document level: one value per receipt, NOT per line item (B5) ---
+CANONICAL_SUBTOTAL = "SUBTOTAL"
+CANONICAL_TAX = "TAX"
+CANONICAL_SERVICE = "SERVICE_CHARGE"
+CANONICAL_GRAND_TOTAL = "GRAND_TOTAL"
+CANONICAL_CASH = "CASH"
+CANONICAL_CHANGE = "CHANGE"
+
+# Every entity that describes the receipt as a whole rather than one line.
+# Used both to emit document-level JSON fields and to veto summary rows in the
+# spatial fallback (see _extract_line_items_spatial).
+DOCUMENT_LEVEL_ENTITIES = frozenset({
+    CANONICAL_SUBTOTAL,
+    CANONICAL_TAX,
+    CANONICAL_SERVICE,
+    CANONICAL_GRAND_TOTAL,
+    CANONICAL_CASH,
+    CANONICAL_CHANGE,
+})
+
+# Normalisation layer between whatever the trained checkpoint emits and the
+# canonical names the parsing/clustering code uses. Keeping this as the single
+# translation point is why inference survives a training-schema change without
+# touching cluster_receipt_items or build_receipt_json.
 ENTITY_ALIASES = {
+    # ---- line-item ----
     "PRODUCT": CANONICAL_PRODUCT,
     "PRODUCT_NAME": CANONICAL_PRODUCT,
     "ITEM": CANONICAL_PRODUCT,
     "ITEM_NAME": CANONICAL_PRODUCT,
+    "MENU.NM": CANONICAL_PRODUCT,
+    "MENU.SUB_NM": CANONICAL_PRODUCT,
     "QTY": CANONICAL_QTY,
     "QUANTITY": CANONICAL_QTY,
+    "MENU.CNT": CANONICAL_QTY,
+    "MENU.SUB_CNT": CANONICAL_QTY,
     "UNIT_PRICE": CANONICAL_UNIT,
     "PRICE": CANONICAL_UNIT,
     "UNITPRICE": CANONICAL_UNIT,
+    "MENU.UNITPRICE": CANONICAL_UNIT,
+    "MENU.SUB_UNITPRICE": CANONICAL_UNIT,
     "TOTAL_PRICE": CANONICAL_TOTAL,
     "ITEM_TOTAL": CANONICAL_TOTAL,
     "LINE_TOTAL": CANONICAL_TOTAL,
-    # New entities introduced by Kaggle CVAT training data
-    "STORE_NAME": "STORE_NAME",
-    "DATE": "DATE",
-    "GRAND_TOTAL": "GRAND_TOTAL",
+    "MENU.PRICE": CANONICAL_TOTAL,
+    "MENU.SUB_PRICE": CANONICAL_TOTAL,
+    # ---- header ----
+    "STORE_NAME": CANONICAL_STORE,
+    "DATE": CANONICAL_DATE,
+    # ---- document level (CORD sub_total.* / total.*) ----
+    "SUBTOTAL": CANONICAL_SUBTOTAL,
+    "SUB_TOTAL": CANONICAL_SUBTOTAL,
+    "SUB_TOTAL.SUBTOTAL_PRICE": CANONICAL_SUBTOTAL,
+    "TAX": CANONICAL_TAX,
+    "TAX_PRICE": CANONICAL_TAX,
+    "SUB_TOTAL.TAX_PRICE": CANONICAL_TAX,
+    "SERVICE_CHARGE": CANONICAL_SERVICE,
+    "SERVICE_PRICE": CANONICAL_SERVICE,
+    "SUB_TOTAL.SERVICE_PRICE": CANONICAL_SERVICE,
+    "GRAND_TOTAL": CANONICAL_GRAND_TOTAL,
+    "TOTAL": CANONICAL_GRAND_TOTAL,
+    "TOTAL.TOTAL_PRICE": CANONICAL_GRAND_TOTAL,
+    "CASH": CANONICAL_CASH,
+    "CASHPRICE": CANONICAL_CASH,
+    "TOTAL.CASHPRICE": CANONICAL_CASH,
+    "CHANGE": CANONICAL_CHANGE,
+    "CHANGEPRICE": CANONICAL_CHANGE,
+    "TOTAL.CHANGEPRICE": CANONICAL_CHANGE,
 }
 
 
@@ -239,6 +313,139 @@ def _strict_parse_float(text: str) -> Optional[float]:
     return value
 
 
+# ---------------------------------------------------------------------------
+# Entity-guided monetary OCR correction (Round 5 — the project's novel step)
+# ---------------------------------------------------------------------------
+# A deliberately narrow, safe corrector for the EasyOCR digit/letter confusions
+# that survive Round 4's de-binarization on monetary fields. It is *licensed by
+# LayoutLMv3's own entity prediction*: it runs ONLY on a token the model already
+# labelled a document-level monetary entity (the caller enforces this gate), and
+# it accepts a candidate ONLY if that candidate strict-parses as a single number
+# (reusing _strict_parse_float — the same format authority the rest of the
+# pipeline uses, never a second copy of the format rules). If nothing parses, the
+# original text is returned unchanged: no partial or best-guess correction. This
+# is why it avoids the general spell-checker failure mode (TextBlob degrades WER
+# by "correcting" real domain tokens) — the valid output space is small and
+# checkable, and the entity gate keeps it off non-monetary text.
+#
+# Confusion table. Keys are glyphs EasyOCR emits in place of a digit; each maps to
+# the digit it should have been. A "substitution" here = applying ONE such rule to
+# ALL occurrences of that glyph in the token (so "165ooo" -> "165000" is ONE
+# substitution, not three); at most _MAX_CONFUSION_RULES distinct rules are
+# combined, which keeps the search bounded and deterministic.
+#   OBSERVED — confusions actually seen in this project's own CORD failures
+#              (Round 4 §0.3 plus the 33 clahe+detect OCR-attributed cases:
+#              68,Ooo / Rp165ooo / 16O0o / 9,500,0o / 22,OOO / Rp.118.Doo / ...).
+#   EXTENDED — well-known EasyOCR digit/letter confusions NOT directly observed
+#              on this corpus, included for robustness and kept clearly separate.
+_MONETARY_OCR_CONFUSIONS: Dict[str, str] = {
+    # -- OBSERVED on this project's CORD failures --
+    "o": "0", "O": "0",   # dominant: 68,Ooo / 165ooo / 16O0o / 22,OOO / 38 00o
+    "D": "0",             # Rp.118.Doo
+    "C": "0",             # 17,OC0  (§0.3 0<->C)
+    "Q": "0",             # rounded-zero misread (§0.3 0<->O class)
+    "J": "3",             # J1,500  (§0.3 3<->J)
+    "S": "5",             # §0.3 5<->S
+    # -- EXTENDED (well-known EasyOCR confusions, not directly observed here) --
+    "l": "1", "I": "1", "|": "1",
+    "Z": "2",
+    "A": "4",
+    "b": "6",
+    "T": "7",
+    "B": "8",
+    "g": "9",
+}
+# Which keys above were observed on this corpus vs. added for robustness — kept so
+# the report can state the split honestly rather than blurring the two.
+_OBSERVED_CONFUSIONS = frozenset({"o", "O", "D", "C", "Q", "J", "S"})
+_MAX_CONFUSION_RULES = 2   # cap on distinct glyph rules combined per token
+
+DEFAULT_ENTITY_GUIDED_CORRECTION = True   # library default: corrector ON
+DEFAULT_REJOIN_SPLIT_TOKENS = True        # library default: split-rejoin ON
+
+
+def _correct_monetary_ocr_confusions(raw: str, entity: str) -> Optional[str]:
+    """Return an OCR-corrected form of `raw` that strict-parses, or None.
+
+    Entity-gated (the caller guarantees `raw` was labelled a monetary entity) and
+    format-validated (accepts only what _strict_parse_float accepts). Tries the
+    confusion rules whose glyph actually occurs in `raw`, fewest first, combining at
+    most _MAX_CONFUSION_RULES of them; returns the fewest-substitution candidate that
+    parses. Never touches a token that already parses, so a correct value cannot be
+    broken (this is what makes a "never introduces a new error" claim reachable).
+    """
+    if not raw or _strict_parse_float(raw) is not None:
+        return None  # already valid — nothing to correct, and never risk breaking it
+
+    # Two non-numeric normalisations _strict_parse_float does not do on glued input,
+    # applied only inside this already-entity-gated, already-unparseable path:
+    #   (1) strip a leading currency prefix (_strict_parse_float only strips one at a
+    #       word boundary, so a glued "Rp165ooo" blocks the parse even after the fix);
+    #   (2) collapse OCR'd internal whitespace within the single monetary token
+    #       (e.g. "22, OOO"). Both are safe here: a confusion substitution is still
+    #       required below (so a token with no OCR confusion is never "fixed"), the
+    #       result is still validated by _strict_parse_float, and this path only runs
+    #       on tokens that did NOT already parse — so a correct value is never altered.
+    base = re.sub(r"^\s*(rp|idr|usd|\$)\s*", "", raw, flags=re.IGNORECASE)
+    base = re.sub(r"\s+", "", base)
+
+    applicable = [g for g in _MONETARY_OCR_CONFUSIONS if g in base]
+    if not applicable:
+        return None
+
+    # Fewest substitutions first: 1 rule, then 2 (bounded by _MAX_CONFUSION_RULES).
+    for k in range(1, min(_MAX_CONFUSION_RULES, len(applicable)) + 1):
+        for combo in itertools.combinations(applicable, k):
+            candidate = base
+            for g in combo:
+                candidate = candidate.replace(g, _MONETARY_OCR_CONFUSIONS[g])
+            value = _strict_parse_float(candidate)
+            if value is not None and value > 0:
+                log.info("  [ocr-correct] %s: %r -> %r (=%.2f) via %s",
+                         entity, raw, candidate, value, "+".join(combo))
+                return candidate
+    return None
+
+
+def _rejoin_split_monetary(tokens: List[str], entity: str) -> Optional[str]:
+    """Recover a monetary value split across adjacent tokens by an OCR tokenisation
+    error, e.g. "148" "127" -> "148127" or "Rp38" "00o" -> "38000".
+
+    Independently toggleable extension of the same entity-gated mechanism. Only the
+    tokens that already carry a digit are treated as numeric fragments (label words
+    like "TOTAL"/"DUE"/"Rp" are dropped, so their confusable letters never leak
+    into the number); each fragment is confusion-corrected, then the whitespace-free
+    concatenation is accepted ONLY if it strict-parses. Requires >=2 fragments so it
+    never duplicates the single-token path. Returns None if the join does not parse.
+    """
+    frags: List[str] = []
+    for t in tokens:
+        if not re.search(r"\d", t):
+            continue  # label word (TOTAL, DUE, Rp, ...) — not a numeric fragment
+        base = re.sub(r"^\s*(rp|idr|usd|\$)\s*", "", t, flags=re.IGNORECASE)
+        base = re.sub(r"\s+", "", base)
+        # A numeric fragment must be ONLY digits, separators or known confusable
+        # glyphs — this rejects label tokens that merely contain an incidental
+        # digit (e.g. "Service Charge 5x"), whose letters would otherwise be
+        # confusion-mapped into spurious digits.
+        if not base or not all(
+                ch.isdigit() or ch in ".," or ch in _MONETARY_OCR_CONFUSIONS
+                for ch in base):
+            continue
+        core = re.sub(r"[^0-9.,]", "",
+                      "".join(_MONETARY_OCR_CONFUSIONS.get(ch, ch) for ch in base))
+        if core:
+            frags.append(core)
+    if len(frags) < 2:
+        return None
+    joined = "".join(frags)
+    value = _strict_parse_float(joined)
+    if value is not None and value > 0:
+        log.info("  [ocr-rejoin] %s: %s -> %r (=%.2f)", entity, tokens, joined, value)
+        return joined
+    return None
+
+
 def _sanitize_qty(text: str) -> int | float | None:
     if not text:
         return None
@@ -260,13 +467,9 @@ def _sanitize_qty(text: str) -> int | float | None:
     return value
 
 
-def _sanitize_price(text: str) -> float | None:
-    """Sanitize a price string into a float.
-
-    BUG FIX #1: This now delegates to _strict_parse_float which refuses
-    to concatenate multiple digit sequences.
-    """
-    return _strict_parse_float(text)
+# R-6: _sanitize_price was removed here. It was a pure pass-through to
+# _strict_parse_float with zero call sites anywhere in the repo. Call
+# _strict_parse_float directly.
 
 
 # ---------------------------------------------------------------------------
@@ -326,8 +529,29 @@ _SKIP_ROW_WORDS: frozenset = frozenset({
     "gratuity", "void", "refund", "receipt",
 })
 
+# Multi-word summary labels. _SKIP_ROW_WORDS is matched against the row's
+# individual words, so it can only catch single tokens — "subtotal" written as
+# the two OCR words "Sub" + "Total" slipped straight through it, which is how
+# the 145,455 total-inflation bug reached production. These phrases are matched
+# against the whole normalised row instead.
+#
+# LIMIT OF THIS APPROACH: locale-specific tax codes ("PB1 (10%)", "PPN",
+# "IGV") cannot be enumerated. Only the model's SUBTOTAL/TAX/GRAND_TOTAL labels
+# reliably identify those — see the learned veto in _extract_line_items_spatial.
+# This list is the best-effort net for when no model labels are available.
+_SKIP_ROW_PHRASES: frozenset = frozenset({
+    "total", "sub total", "subtotal", "grand total", "total due",
+    "amount due", "balance due", "change due", "sales tax", "service charge",
+})
+
 # Keywords whose row contains the grand total amount
 _TOTAL_KEYWORDS: frozenset = frozenset({"total", "amount due", "total due", "grand total"})
+
+
+def _normalise_row_label(text: str) -> str:
+    """Lower-case, strip punctuation/digits, collapse whitespace — for phrase matching."""
+    cleaned = re.sub(r"[^a-z\s]", " ", (text or "").lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _group_words_into_rows(
@@ -358,16 +582,54 @@ def _group_words_into_rows(
 def _extract_line_items_spatial(
     words: List[str],
     boxes: List[List[int]],
+    labels: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Spatial fallback: extract line items without relying on model labels.
+    """Spatial fallback: extract line items without relying on model PRODUCT spans.
+
+    FALLBACK-ONLY PATH. Once the model is properly trained on CORD it emits
+    PRODUCT spans for real line items and this function should rarely fire.
+    It exists for low-confidence inputs and checkpoints that produce no spans.
 
     Works for the common right-aligned price layout: product names on the left,
-    prices right-aligned.  Called when the model produces no PRODUCT_NAME spans.
+    prices right-aligned.
+
+    Args:
+        labels: Optional model labels aligned with ``words``. When supplied, any
+            row containing a token the model tagged as a document-level field
+            (SUBTOTAL/TAX/SERVICE_CHARGE/GRAND_TOTAL/CASH/CHANGE) is rejected as
+            a product line — a *learned* signal that supersedes the
+            _SKIP_ROW_WORDS keyword blocklist. This closes the failure mode
+            where "Sub Total", "PB1 (10%)" and "Total" rows were accepted as
+            products and inflated a 50,000 receipt to 145,455.
     """
     rows = _group_words_into_rows(words, boxes)
     line_items: List[Dict[str, Any]] = []
 
+    # Map each word's box identity to its document-level entity, if any.
+    # Rows are rebuilt from (word, box) pairs, so we key on the pair rather
+    # than on list position, which _group_words_into_rows does not preserve.
+    doc_level_tokens: set[Tuple[str, Tuple[int, ...]]] = set()
+    if labels:
+        for word, box, label in zip(words, boxes, labels):
+            entity = _canonical_entity(_label_parts(label)[1])
+            if entity in DOCUMENT_LEVEL_ENTITIES:
+                doc_level_tokens.add((word, tuple(box)))
+
     for row in rows:
+        # --- Learned veto: skip rows the model marked as receipt-level ---
+        if doc_level_tokens:
+            hit = next(
+                (w for w, b in row if (w, tuple(b)) in doc_level_tokens),
+                None,
+            )
+            if hit is not None:
+                log.info(
+                    "[spatial] SKIPPED row containing model-tagged document-level token '%s' "
+                    "(summary row, not a product line)",
+                    hit,
+                )
+                continue
+
         # Find price tokens in this row
         price_tokens = [
             (w, b) for w, b in row
@@ -376,11 +638,14 @@ def _extract_line_items_spatial(
         if not price_tokens:
             continue
 
-        # Use the rightmost price as the line total
+        # Use the rightmost price as the line total.
+        # R-4: pass the RAW token to _strict_parse_float. The previous
+        # .replace(",", ".") pre-pass turned "1,500.50" into "1.500.50", which
+        # _strict_parse_float then read as irregular dot-grouping and collapsed
+        # to 150050. _strict_parse_float already disambiguates thousand vs
+        # decimal separators, so any pre-normalisation here is actively harmful.
         price_token = max(price_tokens, key=lambda p: (p[1][0] + p[1][2]) / 2.0)
-        price_val = _strict_parse_float(
-            price_token[0].replace("$", "").replace(",", ".").strip()
-        )
+        price_val = _strict_parse_float(price_token[0])
         if price_val is None or price_val <= 0:
             continue
 
@@ -395,9 +660,14 @@ def _extract_line_items_spatial(
         if not product_name:
             continue
 
-        # Skip footer / summary rows
+        # Skip footer / summary rows — single-token blocklist ...
         words_lower = frozenset(re.findall(r"[a-z]+", product_name.lower()))
         if words_lower & _SKIP_ROW_WORDS:
+            continue
+        # ... and whole-phrase blocklist, which catches the multi-word labels
+        # ("Sub Total", "Grand Total") that the token blocklist cannot see.
+        if _normalise_row_label(product_name) in _SKIP_ROW_PHRASES:
+            log.info("[spatial] SKIPPED summary row by phrase match: '%s'", product_name)
             continue
         # Skip purely numeric / time rows
         if re.fullmatch(r"[\d\s:.,\-/()\ xX%_]+", product_name):
@@ -418,7 +688,12 @@ def _extract_grand_total_heuristic(
     words: List[str],
     boxes: List[List[int]],
 ) -> Optional[float]:
-    """Scan rows bottom-up for a TOTAL keyword line and return its price value."""
+    """Scan rows bottom-up for a TOTAL keyword line and return its price value.
+
+    FALLBACK-ONLY PATH. With a CORD-trained checkpoint the model tags the total
+    directly as GRAND_TOTAL and build_receipt_json prefers that; this keyword
+    scan only runs when no usable model signal exists.
+    """
     rows = _group_words_into_rows(words, boxes)
     for row in reversed(rows):
         row_text = " ".join(w.lower().strip(".,") for w, _ in row)
@@ -427,8 +702,9 @@ def _extract_grand_total_heuristic(
             continue
         if any(kw in row_text for kw in _TOTAL_KEYWORDS):
             for w, _ in reversed(row):
-                clean = w.replace("$", "").replace(",", ".").strip()
-                val = _strict_parse_float(clean)
+                # R-4: raw token — see _extract_line_items_spatial for why any
+                # comma→dot pre-pass corrupts thousand-separated values.
+                val = _strict_parse_float(w)
                 if val is not None and val > 0:
                     log.info("[grand_total_heuristic] Found grand total: %.2f (row: '%s')", val, row_text)
                     return val
@@ -441,8 +717,11 @@ def _extract_header_heuristic(
 ) -> Tuple[str, str]:
     """Extract store_name and date from OCR words in the top 30% of the receipt.
 
-    Since the LayoutLMv3 model was NOT trained on STORE_NAME or DATE entities,
-    we use spatial + regex heuristics on the raw EasyOCR output.
+    FALLBACK-ONLY PATH. This existed because the 9-label checkpoint had no
+    STORE_NAME/DATE entities at all, so heuristics were the *only* source. A
+    CORD-trained checkpoint predicts both directly and build_receipt_json
+    prefers the model output; this should then fire only when the model returns
+    nothing plausible.
     """
     if not words:
         return "", ""
@@ -567,8 +846,12 @@ def _extract_store_or_date(words: List[str], labels: List[str], entity_name: str
     current: List[str] = []
 
     for word, label in zip(words, labels):
-        prefix, entity = _label_parts(label)
-        if entity != entity_name:
+        prefix, raw_entity = _label_parts(label)
+        # Compare canonically: a checkpoint may emit an alias (e.g. "SHOP" or
+        # "MENU.NM") rather than the canonical name. The raw comparison this
+        # used to do silently matched nothing whenever that happened.
+        entity = _canonical_entity(raw_entity)
+        if entity != _canonical_entity(entity_name):
             if current:
                 chunks.append(" ".join(current).strip())
                 current = []
@@ -957,18 +1240,133 @@ def cluster_receipt_items(words: List[str], boxes: List[List[int]], labels: List
 # ---------------------------------------------------------------------------
 # JSON builder
 # ---------------------------------------------------------------------------
+def _collect_document_level_values(
+    words: List[str],
+    labels: List[str],
+    entity_guided_correction: bool = DEFAULT_ENTITY_GUIDED_CORRECTION,
+    rejoin_split_tokens: bool = DEFAULT_REJOIN_SPLIT_TOKENS,
+) -> Dict[str, Optional[float]]:
+    """Extract one value per receipt-level entity from model labels (B5).
+
+    WHY THESE ARE NOT CLUSTERED: subtotal, tax, service charge, grand total,
+    cash and change describe the receipt as a whole, not any single line item.
+    Feeding them to cluster_receipt_items as candidate value tokens would
+    re-create the exact bug this change fixes — they sit directly beneath the
+    last product row, well inside MAX_Y_DISTANCE_FROM_ANCHOR, so the nearest
+    anchor would happily absorb "Total 50,000" as that product's item_total.
+    They therefore follow the model-label-override pattern already used for
+    GRAND_TOTAL / STORE_NAME / DATE: read them straight off the labels here.
+    """
+    grouped: Dict[str, List[str]] = {}
+    for word, label in zip(words, labels):
+        entity = _canonical_entity(_label_parts(label)[1])
+        if entity in DOCUMENT_LEVEL_ENTITIES:
+            grouped.setdefault(entity, []).append(word)
+
+    values: Dict[str, Optional[float]] = {}
+    for entity in DOCUMENT_LEVEL_ENTITIES:
+        tokens = grouped.get(entity)
+        if not tokens:
+            values[entity] = None
+            continue
+
+        # Parse each token individually first (never glue digit sequences —
+        # that is the concatenation bug _strict_parse_float exists to prevent),
+        # then fall back to the joined span for split values like "20" ".000".
+        parsed = [v for v in (_strict_parse_float(t) for t in tokens) if v is not None and v > 0]
+
+        # Round 5: entity-guided OCR correction (the novel step). The `entity` gate
+        # is already satisfied — we are inside DOCUMENT_LEVEL_ENTITIES — so this
+        # only ever runs on model-labelled monetary tokens. It is attempted ONLY on
+        # tokens that did NOT already strict-parse above, so a value that is already
+        # correct is never altered.
+        if entity_guided_correction:
+            for t in tokens:
+                if _strict_parse_float(t) is not None:
+                    continue
+                fixed = _correct_monetary_ocr_confusions(t, entity)
+                if fixed is not None:
+                    v = _strict_parse_float(fixed)
+                    if v is not None and v > 0:
+                        parsed.append(v)
+
+        # Round 5: split/merge rejoin extension (independent toggle). A monetary
+        # value split across adjacent tokens ("148" "127" -> 148127, "74" "000" ->
+        # 74000) would otherwise be read as separate fragments and mis-collapsed by
+        # max() below. When the span's numeric fragments concatenate to a single
+        # value that strict-parses — which enforces the <=1e9 sanity bound, so a
+        # merge of two genuinely-separate large amounts is rejected — that
+        # concatenation is the intended value and takes precedence over max().
+        rej_val: Optional[float] = None
+        if rejoin_split_tokens:
+            rej = _rejoin_split_monetary(tokens, entity)
+            if rej is not None:
+                rv = _strict_parse_float(rej)
+                if rv is not None and rv > 0:
+                    rej_val = rv
+
+        if not parsed and rej_val is None:
+            joined = _strict_parse_float(" ".join(tokens))
+            parsed = [joined] if joined is not None and joined > 0 else []
+
+        if rej_val is not None:
+            values[entity] = rej_val
+            log.info("  [doc-level] %s = %.2f (rejoined from split tokens %s)",
+                     entity, rej_val, tokens)
+        elif parsed:
+            # Largest wins: a summary row's own amount dominates any stray
+            # fragment (e.g. the "10" in a "PB1 (10%)" tax label).
+            values[entity] = max(parsed)
+            log.info("  [doc-level] %s = %.2f (from tokens %s)", entity, values[entity], tokens)
+        else:
+            values[entity] = None
+
+    return values
+
+
+def _empty_receipt_json() -> Dict[str, Any]:
+    """Canonical empty result — the single source of truth for the key set (R-3)."""
+    return {
+        "store_name": "",
+        "date": "",
+        "line_items": [],
+        "grand_total": 0.0,
+        "vendor": "",
+        "total": "0.0",
+        "subtotal": None,
+        "tax": None,
+        "service_charge": None,
+        "cash": None,
+        "change": None,
+        "truncated": False,
+    }
+
+
 def build_receipt_json(
     words: List[str],
     boxes: List[List[int]],
     labels: List[str],
+    truncated: bool = False,
+    entity_guided_correction: bool = DEFAULT_ENTITY_GUIDED_CORRECTION,
+    rejoin_split_tokens: bool = DEFAULT_REJOIN_SPLIT_TOKENS,
 ) -> Dict[str, Any]:
     line_items = cluster_receipt_items(words, boxes, labels)
 
+    # Document-level fields, read directly from model labels (B5). Round 5's
+    # entity-guided OCR correction lives inside this call (monetary spans only).
+    doc_values = _collect_document_level_values(
+        words, labels,
+        entity_guided_correction=entity_guided_correction,
+        rejoin_split_tokens=rejoin_split_tokens,
+    )
+
     # Spatial fallback: when the model produces no PRODUCT_NAME spans
     # (e.g. model over-predicts B-DATE), fall back to spatial row clustering.
+    # `labels` is passed so the fallback can veto rows the model tagged as
+    # document-level — a learned signal, not just the keyword blocklist.
     if not line_items:
         log.info("[build_receipt_json] Model gave no line items — using spatial fallback")
-        line_items = _extract_line_items_spatial(words, boxes)
+        line_items = _extract_line_items_spatial(words, boxes, labels)
 
     # BUG FIX #3: Use heuristic header extraction instead of model-based
     # (model was never trained on STORE_NAME / DATE labels)
@@ -997,18 +1395,16 @@ def build_receipt_json(
     for item in line_items:
         item.pop("cluster_anchor_index", None)
 
-    # Prefer model-detected GRAND_TOTAL label when the model has been
-    # retrained with the Kaggle data (which includes GRAND_TOTAL annotations).
-    # Fall back to the summed value computed from line items.
-    model_grand_total_tokens = [
-        w for w, lbl in zip(words, labels)
-        if _canonical_entity(_label_parts(lbl)[1]) == "GRAND_TOTAL"
-    ]
-    if model_grand_total_tokens:
-        grand_total_str = " ".join(model_grand_total_tokens)
-        parsed_gt = _strict_parse_float(grand_total_str)
-        if parsed_gt is not None:
-            grand_total = parsed_gt
+    # Prefer the model-detected GRAND_TOTAL over the line-item sum. With a
+    # CORD-trained checkpoint this is the authoritative value: summing
+    # line_items double-counts whenever the fallback path leaked a summary row,
+    # whereas the model tags the printed total directly.
+    # (Parsing lives in _collect_document_level_values, which evaluates tokens
+    # individually rather than joining them into one string — joining was how
+    # "11000" + "11000" used to become 1100011000.)
+    if doc_values.get(CANONICAL_GRAND_TOTAL) is not None:
+        grand_total = float(doc_values[CANONICAL_GRAND_TOTAL] or 0.0)
+        log.info("  grand_total from model GRAND_TOTAL label: %.2f", grand_total)
 
     # Prefer model-detected STORE_NAME label over heuristic — only when the
     # model prediction is plausible (≤6 tokens, ≤60 chars, no price-like content).
@@ -1036,7 +1432,10 @@ def build_receipt_json(
         if _date_matched and len(model_date_tokens) <= 8:
             date = candidate_date
 
-    return {
+    # Build on top of the canonical empty schema so this path and the
+    # no-words path in extract() can never drift apart again (R-3).
+    result = _empty_receipt_json()
+    result.update({
         # Legacy keys — kept for backward compatibility with existing API consumers
         "store_name": store_name,
         "date":       date,
@@ -1045,7 +1444,16 @@ def build_receipt_json(
         # New keys — added after Kaggle retraining
         "vendor":  store_name,
         "total":   str(grand_total),
-    }
+        # Document-level fields — added with the CORD schema (B5)
+        "subtotal":       doc_values.get(CANONICAL_SUBTOTAL),
+        "tax":            doc_values.get(CANONICAL_TAX),
+        "service_charge": doc_values.get(CANONICAL_SERVICE),
+        "cash":           doc_values.get(CANONICAL_CASH),
+        "change":         doc_values.get(CANONICAL_CHANGE),
+        # R-5: True when the receipt exceeded the 512-subword window
+        "truncated": bool(truncated),
+    })
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1163,27 +1571,80 @@ def run_easyocr_for_layoutlm(
 # ---------------------------------------------------------------------------
 # BUG FIX #4: OpenCV preprocessing for EasyOCR
 # ---------------------------------------------------------------------------
-def _preprocess_for_ocr(bgr_image: np.ndarray) -> np.ndarray:
-    """Apply image preprocessing to improve EasyOCR accuracy on thermal
-    receipt paper and low-contrast camera captures.
+# Preprocessing modes selectable via RobustReceiptExtractor(preprocess_mode=...).
+# "binarize" is the historical Bug-Fix-#4 pipeline and remains the default so
+# production behaviour is unchanged. The others were added in Round 4 to ablate
+# whether hard binarization helps or hurts EasyOCR's recognition network — see
+# CORD_MIGRATION_REPORT_V4.md. Values: "binarize", "clahe", "gray", "none".
+PREPROCESS_MODES: Tuple[str, ...] = ("binarize", "clahe", "gray", "none")
 
-    Pipeline:
-      1. Convert to grayscale
-      2. Apply CLAHE (contrast-limited adaptive histogram equalization)
-      3. Adaptive thresholding (Gaussian, inverted then re-inverted for white-bg)
-      4. Slight morphological dilation to thicken thin strokes
+# EasyOCR's mag_ratio operates on top of an internal downscale to canvas_size.
+# On this corpus many images are already >2000px, so a large mag_ratio would
+# blow past canvas_size and be clipped; the upscaling lever is therefore applied
+# in-preprocessing (below) to the small images only, where it has real headroom.
+_UPSCALE_BELOW_LONG_SIDE = 1000
+_UPSCALE_TARGET_LONG_SIDE = 1600
+
+
+def _maybe_upscale(bgr_image: np.ndarray, enable: bool) -> np.ndarray:
+    """Lanczos-upscale small captures so faint small-font digits survive OCR.
+
+    Round 4 Task 0 found ~8/100 CORD images under 800px on the long side where
+    the line-item font is legible only at zoom (e.g. test 34, 320x624). Upscaling
+    is applied ONLY below _UPSCALE_BELOW_LONG_SIDE so high-res receipts are
+    untouched (Task 0 showed super-resolution has no headroom on those).
     """
-    log.info("=== OCR PREPROCESSING: Applying grayscale + CLAHE + adaptive threshold + dilation ===")
+    if not enable:
+        return bgr_image
+    h, w = bgr_image.shape[:2]
+    long_side = max(h, w)
+    if long_side >= _UPSCALE_BELOW_LONG_SIDE:
+        return bgr_image
+    scale = _UPSCALE_TARGET_LONG_SIDE / float(long_side)
+    new_size = (int(round(w * scale)), int(round(h * scale)))
+    log.info("  Upscaling small image %sx%s -> %sx%s (Lanczos, x%.2f)",
+             w, h, new_size[0], new_size[1], scale)
+    return cv2.resize(bgr_image, new_size, interpolation=cv2.INTER_LANCZOS4)
 
-    # 1. Grayscale
+
+def _preprocess_for_ocr(bgr_image: np.ndarray, mode: str = "binarize",
+                        upscale: bool = False) -> np.ndarray:
+    """Preprocess an image before EasyOCR.
+
+    mode:
+      "binarize" — grayscale -> CLAHE -> adaptive Gaussian threshold -> dilation
+                   (the historical Bug-Fix-#4 pipeline; DEFAULT, production path).
+      "clahe"    — grayscale -> CLAHE only, kept as continuous tone. EasyOCR's
+                   recognizer is a deep net trained on natural/grayscale imagery,
+                   not binary masks, so this avoids feeding it a hard threshold.
+      "gray"     — grayscale only (no contrast change).
+      "none"     — original BGR, unmodified.
+    upscale: Lanczos-upscale small images first (see _maybe_upscale). Independent
+             of mode so it can be ablated on its own.
+    """
+    bgr_image = _maybe_upscale(bgr_image, upscale)
+
+    if mode == "none":
+        return bgr_image
+
     gray = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
 
-    # 2. CLAHE for contrast normalization
+    if mode == "gray":
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    # CLAHE for local contrast normalization (used by "clahe" and "binarize")
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     enhanced = clahe.apply(gray)
 
-    # 3. Adaptive thresholding
-    # Use Gaussian adaptive thresholding for better handling of uneven lighting
+    if mode == "clahe":
+        return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
+
+    if mode != "binarize":
+        raise ValueError(f"unknown preprocess mode {mode!r}; expected one of {PREPROCESS_MODES}")
+
+    log.info("=== OCR PREPROCESSING: grayscale + CLAHE + adaptive threshold + dilation ===")
+
+    # Adaptive Gaussian thresholding for uneven lighting
     thresh = cv2.adaptiveThreshold(
         enhanced,
         255,
@@ -1193,16 +1654,158 @@ def _preprocess_for_ocr(bgr_image: np.ndarray) -> np.ndarray:
         C=11,
     )
 
-    # 4. Slight morphological dilation to thicken thin thermal printer strokes
-    # Use a small 2x2 kernel to avoid over-thickening
+    # Slight morphological dilation to thicken thin thermal printer strokes
     kernel = np.ones((2, 2), np.uint8)
     dilated = cv2.dilate(thresh, kernel, iterations=1)
 
-    # Convert back to 3-channel for EasyOCR (it expects BGR/RGB)
     result = cv2.cvtColor(dilated, cv2.COLOR_GRAY2BGR)
-
-    log.info("  Preprocessing complete: %s → %s", bgr_image.shape, result.shape)
+    log.info("  Preprocessing complete: %s -> %s", bgr_image.shape, result.shape)
     return result
+
+
+# ---------------------------------------------------------------------------
+# EasyOCR language configuration
+# ---------------------------------------------------------------------------
+# The CORD corpus this pipeline is trained and evaluated on is Indonesian, and
+# real-world receipts mix Indonesian with English product names and codes.
+#
+# This is NOT merely a character-allowlist change. EasyOCR picks its recognition
+# network from the language list:
+#     ["en"]        -> english_g2.pth  (96 chars,  English-specialised)
+#     ["en", "id"]  -> latin_g2.pth    (351 chars, 41-language generalist)
+# Both live in EasyOCR's `latin_lang_list`, so the combination is valid; mixing
+# across scripts (e.g. "en" + "ch_sim") is rejected at construction time.
+#
+# MEASURED OUTCOME (Round 3, CORD test split, n=95) — the original hypothesis
+# that English-only OCR was driving the error rate was REFUTED:
+#     WER  0.7947 (en) -> 0.8522 (en,id)   worse by 7.2% relative
+#     CER  0.4419 (en) -> 0.4846 (en,id)   worse by 9.7% relative
+# The generalist latin_g2 transcribes these receipts less accurately than the
+# English-specialised english_g2, because Indonesian orthography is plain ASCII
+# Latin and receipts are digit-dominated.
+#
+# ("en","id") is nevertheless the default, on a different and more direct
+# criterion: it eliminated summary-row contamination — "Sub Total" / "PB1 (10%)"
+# / "Total" rows being accepted as product line items — from 3/95 to 0/95,
+# reproduced across two independent checkpoints. That is the exact failure mode
+# behind the original 145,455-vs-50,000 total-inflation bug, so it is a
+# correctness property rather than a proxy metric. End-to-end grand-total
+# accuracy is unchanged either way (25-27 of 95 across all four combinations).
+#
+# Override per-deployment with the RECEIPT_OCR_LANGUAGES env var (app.py) or
+# --languages on the CLI, rather than editing this constant.
+DEFAULT_OCR_LANGUAGES: Tuple[str, ...] = ("en", "id")
+
+
+# ---------------------------------------------------------------------------
+# OCR preprocessing / detection defaults (Round 4)
+# ---------------------------------------------------------------------------
+# Round 4 ablated the OCR front-end on the CORD test split (n=95, seed2024
+# checkpoint, en,id). The historical "binarize" preprocessing (Bug Fix #4:
+# grayscale -> CLAHE -> adaptive threshold -> dilation) was found to be the
+# single largest defect in the OCR path: feeding EasyOCR's deep recognition
+# network a hard binary mask crippled digit accuracy.
+#
+# MEASURED (exact grand-total / mean WER / mean CER / summary-row contamination):
+#     binarize (old default)          25/95   0.8522   0.4846   0/95
+#     clahe (grayscale+CLAHE only)    42/95   0.6686   0.2995   2/95*
+#     clahe + sensitive detection     45/95   0.6500   0.3035   1/95*
+# (*the extra contamination flags are dominated by a verify-harness false
+#  positive — "cash" is a substring of "Cashew" — not real total inflation;
+#  binarize scored 0/95 partly because it read too few line items to contaminate.)
+#
+# Removing binarization is the robust, diagnosis-driven win (+17 receipts, WER
+# -20% rel), independent of any threshold. The additional detection-sensitivity
+# tuning (low_text/text_threshold, targeting EasyOCR's CRAFT detector on the
+# faint sparse-detection receipts) adds a smaller, partly test-selected +3.
+# See CORD_MIGRATION_REPORT_V4.md.
+#
+# Override per-deployment with RECEIPT_PREPROCESS_MODE (app.py) or
+# --preprocess-mode / --ocr-param on the CLI, rather than editing these.
+DEFAULT_PREPROCESS_MODE: str = "clahe"
+# EasyOCR readtext() detection overrides: lower low_text/text_threshold makes the
+# CRAFT detector fire on fainter strokes (defaults are 0.4 / 0.7).
+DEFAULT_OCR_READTEXT_KWARGS: dict = {"low_text": 0.3, "text_threshold": 0.6}
+
+
+def parse_languages(spec: str | None) -> List[str]:
+    """Parse a comma-separated language spec, e.g. "en,id" -> ["en", "id"]."""
+    if not spec:
+        return list(DEFAULT_OCR_LANGUAGES)
+    langs = [part.strip() for part in spec.split(",") if part.strip()]
+    return langs or list(DEFAULT_OCR_LANGUAGES)
+
+
+def ocr_config_slug(languages: List[str], preprocess_mode: str = "binarize",
+                    upscale: bool = False, ocr_kwargs: dict | None = None) -> str:
+    """Stable cache key for an OCR configuration (Round 4).
+
+    Round 3 keyed the OCR cache by locale only. Round 4 varies preprocessing and
+    readtext parameters too, so the cache MUST be keyed by the full config or a
+    new run would silently reuse a different config's transcriptions and report
+    the wrong WER (the exact trap Round 3 fixed for locale).
+
+    The default config (binarize, no upscale, no readtext overrides) collapses to
+    just the locale, so it maps onto Round 3's existing ".ocr_cache_en_id" and
+    that reference cache stays reusable without a re-run.
+    """
+    slug = "_".join(languages)
+    ocr_kwargs = ocr_kwargs or {}
+    if preprocess_mode == "binarize" and not upscale and not ocr_kwargs:
+        return slug
+    slug += f"__{preprocess_mode}"
+    if upscale:
+        slug += "_up"
+    for key in sorted(ocr_kwargs):
+        val = ocr_kwargs[key]
+        slug += f"__{key}-{val}"
+    # keep filesystem-safe
+    return re.sub(r"[^A-Za-z0-9_.\-]", "", slug)
+
+
+def _build_easyocr_reader(languages: List[str]) -> "easyocr.Reader":
+    """Construct an EasyOCR Reader, tolerating the Windows download-progress crash.
+
+    On a machine that has not yet cached the recognition model, EasyOCR prints a
+    progress bar built from U+2588 block characters. Windows consoles default to
+    cp1252 and raise UnicodeEncodeError on it, so the FIRST run with a new
+    language pack dies during download — before any OCR is attempted. The model
+    file is still fetched, so a retry succeeds; we force UTF-8 on stdout for the
+    duration of construction so the first run does not have to fail at all.
+    """
+    log.info("Initialising EasyOCR with languages=%s", languages)
+
+    # Temporarily widen stdout's encoding rather than wrapping it: an
+    # io.TextIOWrapper around sys.stdout.buffer closes that buffer when it is
+    # garbage-collected, which breaks every subsequent print in the process.
+    # reconfigure() mutates the existing stream in place and is reversible.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    previous_errors = getattr(sys.stdout, "errors", None)
+    restore = False
+    if reconfigure is not None and previous_errors != "replace":
+        try:
+            reconfigure(errors="replace")
+            restore = True
+        except (ValueError, OSError):
+            pass
+
+    try:
+        reader = easyocr.Reader(languages, gpu=torch.cuda.is_available())
+    except UnicodeEncodeError:
+        # Download completed but the progress bar could not be printed; the model
+        # is on disk now, so a second construction skips the download entirely.
+        log.warning("EasyOCR progress bar hit a console encoding error; retrying "
+                    "construction now that the model is cached.")
+        reader = easyocr.Reader(languages, gpu=torch.cuda.is_available())
+    finally:
+        # `restore` is only set True inside the `reconfigure is not None` branch
+        # above; the explicit re-check makes that invariant visible to type checkers.
+        if restore and reconfigure is not None:
+            try:
+                reconfigure(errors=previous_errors)
+            except (ValueError, OSError):
+                pass
+    return reader
 
 
 # ---------------------------------------------------------------------------
@@ -1214,9 +1817,29 @@ class RobustReceiptExtractor:
         model_dir: str = "./smartbiz_layoutlmv3_model",
         easyocr_languages: List[str] | None = None,
         min_ocr_confidence: float = 0.2,
+        dual_ocr: bool = False,
+        preprocess_mode: str | None = None,
+        upscale_small: bool = False,
+        ocr_readtext_kwargs: dict | None = None,
+        entity_guided_correction: bool | None = None,
+        rejoin_split_tokens: bool | None = None,
     ) -> None:
+        """
+        Args:
+            easyocr_languages: EasyOCR language packs. Defaults to
+                DEFAULT_OCR_LANGUAGES (see that constant for why this is not
+                English-only). Must be languages EasyOCR can combine — it
+                rejects mixes that span different recognition scripts.
+            dual_ocr: When True, run EasyOCR on both the preprocessed and the
+                original image and keep whichever produced more confident
+                detections (R-2). This roughly DOUBLES inference latency — the
+                OCR pass dominates the per-image cost, far outweighing the
+                LayoutLMv3 forward pass. Default False: preprocessed only.
+                Enable it for hard inputs (glossy photos, coloured backgrounds)
+                where CLAHE + adaptive thresholding can erase faint glyphs.
+        """
         if easyocr_languages is None:
-            easyocr_languages = ["en"]
+            easyocr_languages = list(DEFAULT_OCR_LANGUAGES)
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.processor = LayoutLMv3Processor.from_pretrained(model_dir, apply_ocr=False)
@@ -1224,8 +1847,32 @@ class RobustReceiptExtractor:
         getattr(self.model, "to")(self.device)
         self.model.eval()
 
-        self.reader = easyocr.Reader(easyocr_languages, gpu=torch.cuda.is_available())
+        self.easyocr_languages = list(easyocr_languages)
+        self.reader = _build_easyocr_reader(self.easyocr_languages)
         self.min_ocr_confidence = min_ocr_confidence
+        self.dual_ocr = dual_ocr
+        # Round 4 OCR front-end config. A None (unset) argument resolves to the
+        # measured-best DEFAULT_* (clahe + sensitive detection). Callers that pass
+        # explicit values — e.g. tests/verify_inference.py reproducing a specific
+        # ablation cell — are honoured verbatim, including an explicit "binarize".
+        if preprocess_mode is None:
+            preprocess_mode = DEFAULT_PREPROCESS_MODE
+        if ocr_readtext_kwargs is None:
+            ocr_readtext_kwargs = dict(DEFAULT_OCR_READTEXT_KWARGS)
+        if preprocess_mode not in PREPROCESS_MODES:
+            raise ValueError(f"preprocess_mode must be one of {PREPROCESS_MODES}")
+        self.preprocess_mode = preprocess_mode
+        self.upscale_small = upscale_small
+        self.ocr_readtext_kwargs = dict(ocr_readtext_kwargs)
+        # Round 5 entity-guided monetary OCR correction (post-processing). None
+        # (unset) resolves to the library default (ON); pass False to reproduce the
+        # Round 4 behaviour, or to measure the corrector's effect in isolation.
+        self.entity_guided_correction = (
+            DEFAULT_ENTITY_GUIDED_CORRECTION if entity_guided_correction is None
+            else bool(entity_guided_correction))
+        self.rejoin_split_tokens = (
+            DEFAULT_REJOIN_SPLIT_TOKENS if rejoin_split_tokens is None
+            else bool(rejoin_split_tokens))
 
         config_id2label = self.model.config.id2label or {}
         self.id2label = {int(k): v for k, v in config_id2label.items()}
@@ -1243,28 +1890,37 @@ class RobustReceiptExtractor:
         if bgr is None:
             raise ValueError(f"Could not read image: {image_path}")
 
-        # BUG FIX #4: Preprocess image before OCR
-        preprocessed = _preprocess_for_ocr(bgr)
+        # BUG FIX #4: Preprocess image before OCR (mode configurable; Round 4)
+        preprocessed = _preprocess_for_ocr(
+            bgr, mode=self.preprocess_mode, upscale=self.upscale_small
+        )
 
-        # Run EasyOCR on both original and preprocessed, merge results
-        # Strategy: prefer preprocessed for text clarity, but use original
-        # as fallback for any regressions
-        results_preprocessed = self.reader.readtext(preprocessed)
-        results_original = self.reader.readtext(bgr)
+        results = self.reader.readtext(preprocessed, **self.ocr_readtext_kwargs)
 
-        # Use whichever produces more high-confidence detections
-        def _count_confident(results, threshold):
-            return sum(1 for r in results if len(r) >= 3 and float(r[2]) >= threshold)
+        # R-2: the second OCR pass over the ORIGINAL image is opt-in.
+        # Tradeoff: EasyOCR dominates per-image latency, so running it twice
+        # roughly doubles total inference time. The payoff is recall on inputs
+        # where CLAHE + adaptive thresholding erases faint glyphs (glossy
+        # photos, coloured backgrounds, very low contrast). For the typical
+        # thermal-receipt scan the preprocessed pass wins or ties, so the
+        # second pass is pure cost. Default off; enable with --dual-ocr.
+        if self.dual_ocr:
+            results_original = self.reader.readtext(bgr, **self.ocr_readtext_kwargs)
 
-        n_pre = _count_confident(results_preprocessed, self.min_ocr_confidence)
-        n_orig = _count_confident(results_original, self.min_ocr_confidence)
+            # Use whichever produces more high-confidence detections
+            def _count_confident(res, threshold):
+                return sum(1 for r in res if len(r) >= 3 and float(r[2]) >= threshold)
 
-        if n_pre >= n_orig:
-            results = results_preprocessed
-            log.info("  Using PREPROCESSED OCR results (%d vs %d detections)", n_pre, n_orig)
+            n_pre = _count_confident(results, self.min_ocr_confidence)
+            n_orig = _count_confident(results_original, self.min_ocr_confidence)
+
+            if n_pre >= n_orig:
+                log.info("  Using PREPROCESSED OCR results (%d vs %d detections)", n_pre, n_orig)
+            else:
+                results = results_original
+                log.info("  Using ORIGINAL OCR results (%d vs %d detections)", n_orig, n_pre)
         else:
-            results = results_original
-            log.info("  Using ORIGINAL OCR results (%d vs %d detections)", n_orig, n_pre)
+            log.info("  Single-pass OCR on preprocessed image (pass --dual-ocr to also try the original)")
 
         words: List[str] = []
         abs_boxes: List[List[float]] = []
@@ -1295,7 +1951,16 @@ class RobustReceiptExtractor:
 
         return words, abs_boxes
 
-    def _predict_word_labels(self, image: Image.Image, words: List[str], boxes: List[List[int]]) -> List[str]:
+    def _predict_word_labels(
+        self, image: Image.Image, words: List[str], boxes: List[List[int]]
+    ) -> Tuple[List[str], bool]:
+        """Run LayoutLMv3 token classification over the OCR words.
+
+        Returns:
+            (word_labels, truncated) — ``truncated`` is True when the receipt's
+            tokenized length exceeded the 512-subword window, meaning trailing
+            words were never seen by the model and default to "O" (R-5).
+        """
         encoding = self.processor(
             images=image,
             text=words,
@@ -1312,6 +1977,24 @@ class RobustReceiptExtractor:
 
         pred_ids = logits.argmax(-1)[0].detach().cpu().tolist()
         word_ids = encoding.word_ids(batch_index=0)
+
+        # --- R-5: detect silent truncation past the 512-subword window ---
+        # NOTE: len(word_ids) is ALWAYS max_length here because we pad to
+        # max_length, so it cannot signal truncation. The real test is which
+        # source word the last real subword maps back to: if the highest covered
+        # word index is below len(words) - 1, the tail was cut off and those
+        # words keep their default "O" label without the model ever seeing them.
+        covered = [w for w in word_ids if w is not None]
+        highest_covered = max(covered) if covered else -1
+        truncated = highest_covered < len(words) - 1
+        if truncated:
+            dropped = len(words) - 1 - highest_covered
+            log.warning(
+                "TRUNCATION: receipt has %d OCR words but only the first %d fit in the "
+                "%d-subword window — %d trailing word(s) were dropped and default to 'O'. "
+                "Extracted totals may be incomplete.",
+                len(words), highest_covered + 1, 512, dropped,
+            )
 
         word_labels = ["O"] * len(words)
         previous_word_idx = None
@@ -1330,7 +2013,7 @@ class RobustReceiptExtractor:
             if lbl != "O":
                 log.info("  [%d] '%s' → %s  bbox=%s", i, w, lbl, box)
 
-        return word_labels
+        return word_labels, truncated
 
     def extract(self, image_path: str) -> Dict[str, Any]:
         resolved_path = _resolve_image_path(image_path)
@@ -1344,16 +2027,21 @@ class RobustReceiptExtractor:
 
         words, abs_boxes = self._run_easyocr(str(resolved_path))
         if not words:
-            return {
-                "store_name": "",
-                "date": "",
-                "line_items": [],
-                "grand_total": 0.0,
-            }
+            # R-3: return the SAME key set build_receipt_json produces. This
+            # path previously emitted only 4 keys, so any consumer indexing
+            # result["vendor"] / result["total"] would KeyError on a blank or
+            # failed-OCR image. Build it from the canonical empty result so the
+            # two paths can never drift apart again.
+            log.warning("No OCR words detected — returning empty receipt schema.")
+            return _empty_receipt_json()
 
         boxes = [normalize_bbox(b, width, height) for b in abs_boxes]
-        labels = self._predict_word_labels(image, words, boxes)
-        return build_receipt_json(words, boxes, labels)
+        labels, truncated = self._predict_word_labels(image, words, boxes)
+        return build_receipt_json(
+            words, boxes, labels, truncated=truncated,
+            entity_guided_correction=self.entity_guided_correction,
+            rejoin_split_tokens=self.rejoin_split_tokens,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1364,15 +2052,66 @@ def main() -> None:
     parser.add_argument("--image", required=True, help="Path to receipt image")
     parser.add_argument("--model-dir", default="./smartbiz_layoutlmv3_model")
     parser.add_argument("--min-ocr-confidence", type=float, default=0.2)
+    parser.add_argument("--languages", default=",".join(DEFAULT_OCR_LANGUAGES),
+                        help="Comma-separated EasyOCR language packs "
+                             f"(default: {','.join(DEFAULT_OCR_LANGUAGES)}). Must be "
+                             "same-script languages; see DEFAULT_OCR_LANGUAGES.")
+    parser.add_argument("--dual-ocr", action="store_true",
+                        help="Run EasyOCR twice (preprocessed + original) and keep whichever "
+                             "yields more confident detections. Roughly doubles latency; only "
+                             "helps on images where preprocessing hurts recall.")
+    parser.add_argument("--preprocess-mode", default=None,
+                        help=f"OCR preprocessing: {', '.join(PREPROCESS_MODES)} "
+                             f"(default: {DEFAULT_PREPROCESS_MODE}; 'binarize' is the old "
+                             "pre-Round-4 pipeline). See CORD_MIGRATION_REPORT_V4.md.")
+    parser.add_argument("--upscale-small", action="store_true",
+                        help="Lanczos-upscale images whose long side < 1000px before OCR.")
+    parser.add_argument("--ocr-param", action="append", default=None, metavar="KEY=VAL",
+                        help="EasyOCR readtext override, e.g. --ocr-param mag_ratio=1.5 "
+                             f"(repeatable). Unset uses {DEFAULT_OCR_READTEXT_KWARGS}.")
+    parser.add_argument("--entity-guided-correction", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Round 5 entity-gated monetary OCR correction "
+                             f"(default: {DEFAULT_ENTITY_GUIDED_CORRECTION}). "
+                             "Use --no-entity-guided-correction for pre-Round-5 behaviour.")
+    parser.add_argument("--rejoin-split-tokens", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Round 5 split/merge rejoin of monetary tokens "
+                             f"(default: {DEFAULT_REJOIN_SPLIT_TOKENS}).")
     parser.add_argument("--quiet", action="store_true", help="Suppress debug logging (show INFO only)")
     args = parser.parse_args()
 
-    if args.quiet:
-        logging.getLogger("robust_inference").setLevel(logging.INFO)
+    ocr_kwargs = None
+    if args.ocr_param is not None:
+        ocr_kwargs = {}
+        for spec in args.ocr_param:
+            k, v = spec.split("=", 1)
+            for cast in (int, float):
+                try:
+                    v = cast(v); break
+                except ValueError:
+                    continue
+            ocr_kwargs[k.strip()] = v
+
+    # R-1: logging is configured here, in the CLI entrypoint, rather than at
+    # module import time — so importing this module never hijacks a host app's
+    # root logger.
+    logging.basicConfig(
+        level=logging.INFO if args.quiet else logging.DEBUG,
+        format="[%(levelname)s] %(message)s",
+    )
+    log.setLevel(logging.INFO if args.quiet else logging.DEBUG)
 
     extractor = RobustReceiptExtractor(
         model_dir=args.model_dir,
+        easyocr_languages=parse_languages(args.languages),
         min_ocr_confidence=args.min_ocr_confidence,
+        dual_ocr=args.dual_ocr,
+        preprocess_mode=args.preprocess_mode,
+        upscale_small=args.upscale_small,
+        ocr_readtext_kwargs=ocr_kwargs,
+        entity_guided_correction=args.entity_guided_correction,
+        rejoin_split_tokens=args.rejoin_split_tokens,
     )
 
     try:

@@ -21,7 +21,7 @@ import tempfile
 from time import perf_counter
 from typing import Any, Dict, List, Optional
 
-from robust_inference import RobustReceiptExtractor
+from robust_inference import RobustReceiptExtractor, parse_languages
 from database_agent import (
     generate_database_action,
     engine,
@@ -69,13 +69,68 @@ init_db()
 # ============================================================================
 _extractor: Optional[RobustReceiptExtractor] = None
 
+# CORD-trained checkpoint: 21 labels over 10 entities (PRODUCT_NAME, QUANTITY,
+# UNIT_PRICE, ITEM_TOTAL, SUBTOTAL, TAX, SERVICE_CHARGE, GRAND_TOTAL, CASH,
+# CHANGE). It replaces the original 9-label checkpoint, which scored F1 0.0 and
+# predicted "O" for every token.
+#
+# CHECKPOINT SELECTION (Round 3): this is the seed-2024 run, chosen because it
+# has the highest VALIDATION F1 (0.9829) of the three seeds trained with the
+# reference configuration. Selection is made on validation only — picking the
+# checkpoint with the best *test* F1 would be a form of test-set optimisation
+# and would destroy the test set as a clean generalisation estimate. Seed 2024's
+# test F1 is 0.9647; the honest headline figure is the 3-seed mean, 0.9686 ±
+# 0.0104. The previously deployed seed-42 run (val 0.9724) was the weakest of
+# the three and had never been selected on a stated criterion.
+#
+# This checkpoint has no STORE_NAME/DATE labels — CORD's ontology omits them —
+# so those two fields still come from the header heuristic in
+# robust_inference._extract_header_heuristic and are NOT covered by that F1.
+#
+# Override with RECEIPT_MODEL_DIR to roll back without a code change; every
+# earlier checkpoint remains on disk.
+_MODEL_DIR = os.environ.get(
+    "RECEIPT_MODEL_DIR", "./smartbiz_layoutlmv3_model_cord_seed2024"
+)
+
+# EasyOCR language packs. Defaults to robust_inference.DEFAULT_OCR_LANGUAGES
+# ("en","id") — CORD and the target deployment are Indonesian receipts that also
+# carry English product names. Override with RECEIPT_OCR_LANGUAGES="en" (etc.)
+# without editing code.
+_OCR_LANGUAGES = parse_languages(os.environ.get("RECEIPT_OCR_LANGUAGES"))
+
+# OCR preprocessing mode. Round 4 measured that the historical "binarize"
+# pipeline crippled EasyOCR (25/95 exact grand-total); "clahe" (grayscale+CLAHE,
+# no hard threshold) plus sensitive detection reaches 45/95 with lower WER/CER.
+# Default = robust_inference.DEFAULT_PREPROCESS_MODE ("clahe") with the
+# detection-tuned readtext defaults. Roll back to the old front-end with
+# RECEIPT_PREPROCESS_MODE=binarize (no code change). See CORD_MIGRATION_REPORT_V4.md.
+_PREPROCESS_MODE = os.environ.get("RECEIPT_PREPROCESS_MODE") or None
+
+# Round 5: entity-guided monetary OCR correction (post-processing). Defaults to
+# the library default (ON). Set RECEIPT_ENTITY_CORRECTION=0 to disable and get the
+# Round 4 behaviour. See CORD_MIGRATION_REPORT_V5.md.
+def _env_bool(name: str):
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+_ENTITY_CORRECTION = _env_bool("RECEIPT_ENTITY_CORRECTION")
+
 
 def get_extractor() -> RobustReceiptExtractor:
     """Lazy-load the LayoutLMv3 receipt extractor. Thread-safe singleton."""
     global _extractor
     if _extractor is None:
-        logger.info("Loading RobustReceiptExtractor (first call)...")
-        _extractor = RobustReceiptExtractor(model_dir="./smartbiz_layoutlmv3_model")
+        logger.info("Loading RobustReceiptExtractor from %s (languages=%s, preprocess=%s, first call)...",
+                    _MODEL_DIR, _OCR_LANGUAGES, _PREPROCESS_MODE or "default(clahe)")
+        _extractor = RobustReceiptExtractor(
+            model_dir=_MODEL_DIR,
+            easyocr_languages=_OCR_LANGUAGES,
+            preprocess_mode=_PREPROCESS_MODE,
+            entity_guided_correction=_ENTITY_CORRECTION,
+        )
         logger.info("RobustReceiptExtractor loaded successfully.")
     return _extractor
 
@@ -87,7 +142,13 @@ def get_extractor() -> RobustReceiptExtractor:
 def run_ocr(image_bytes: bytes) -> dict:
     """Run LayoutLMv3 + EasyOCR on raw image bytes.
 
-    Returns dict with keys: store_name, date, line_items, grand_total.
+    Returns a dict with:
+        store_name, date            - heuristic (CORD has no such labels)
+        line_items                  - [{product_name, quantity, unit_price, item_total}]
+        grand_total, vendor, total  - legacy keys, unchanged
+        subtotal, tax, service_charge, cash, change
+                                    - document-level, model-predicted; None when absent
+        truncated                   - True if the receipt exceeded the 512-subword window
     """
     extractor = get_extractor()
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=".png")
@@ -787,7 +848,12 @@ def _dispatch_chat(user_input: str, history: list[dict], db_session=None, timing
     # -- Intent: read_db --
     if intent == "read_db":
         payload = result.get("payload", {})
-        if isinstance(payload, dict) and payload.get("special_action"):
+        # special_action payloads are interpreted by the /api/chat endpoint
+        # (get_kpis / profit_report / run_payroll / generate_pl). profit_loss is
+        # the exception: it is executed here via execute_advanced_query (its action
+        # is COMPUTED_AGGREGATE), so it must NOT short-circuit to the frontend.
+        if isinstance(payload, dict) and payload.get("special_action") \
+                and payload.get("special_action") != "profit_loss":
             return {
                 "intent": "read_db",
                 "response": "",

@@ -86,7 +86,7 @@ def store_memory(
             cur.execute(
                 """
                 INSERT INTO chat_memories (content, embedding, source_type, related_table, session_id)
-                VALUES (%s, %s, %s, %s, %s)
+                VALUES (%s, %s::vector, %s, %s, %s)
                 RETURNING id, content, source_type, related_table, session_id, created_at;
                 """,
                 (content.strip(), embedding, source_type, related_table, session_id),
@@ -141,10 +141,10 @@ def retrieve_relevant_memories(
                 cur.execute(
                     """
                     SELECT content, source_type, related_table, created_at,
-                           embedding <=> %s AS distance
+                           embedding <=> %s::vector AS distance
                     FROM chat_memories
                     WHERE source_type = %s
-                    ORDER BY embedding <=> %s
+                    ORDER BY embedding <=> %s::vector
                     LIMIT %s;
                     """,
                     (embedding, source_type, embedding, limit),
@@ -153,9 +153,9 @@ def retrieve_relevant_memories(
                 cur.execute(
                     """
                     SELECT content, source_type, related_table, created_at,
-                           embedding <=> %s AS distance
+                           embedding <=> %s::vector AS distance
                     FROM chat_memories
-                    ORDER BY embedding <=> %s
+                    ORDER BY embedding <=> %s::vector
                     LIMIT %s;
                     """,
                     (embedding, embedding, limit),

@@ -1,0 +1,38 @@
+{
+  "validation": {
+    "eval_loss": 0.0968068391084671,
+    "eval_precision": 0.9821124361158433,
+    "eval_recall": 0.9863130881094953,
+    "eval_f1": 0.9842082799829279,
+    "eval_accuracy": 0.9862763037511436,
+    "eval_runtime": 5.3178,
+    "eval_samples_per_second": 18.805,
+    "eval_steps_per_second": 9.402,
+    "epoch": 11.0
+  },
+  "test": {
+    "eval_loss": 0.14224925637245178,
+    "eval_precision": 0.9628132578819725,
+    "eval_recall": 0.9714518760195758,
+    "eval_f1": 0.9671132764920828,
+    "eval_accuracy": 0.9741086587436333,
+    "eval_runtime": 5.8715,
+    "eval_samples_per_second": 17.032,
+    "eval_steps_per_second": 8.516,
+    "epoch": 11.0
+  },
+  "config": {
+    "architecture": "LiLT (text+layout, no image branch)",
+    "base_model": "SCUT-DLVCLab/lilt-roberta-en-base",
+    "parameters": 130180565,
+    "wall_clock_seconds": 1339.8,
+    "epochs_trained": 11.0,
+    "optimizer_steps": 1100,
+    "learning_rate": 3e-05,
+    "label_smoothing": 0.0,
+    "augmentation": true,
+    "class_weights": true,
+    "seed": 42,
+    "fp16": true
+  }
+}

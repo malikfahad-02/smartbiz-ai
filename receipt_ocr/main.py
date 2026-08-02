@@ -11,9 +11,12 @@ Run:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
+
+import httpx as _httpx
 from contextlib import asynccontextmanager
 from datetime import datetime, date
 from datetime import datetime as dt
@@ -88,10 +91,92 @@ def _daily_summary_job():
 # Lifespan - warm up DB on startup
 # ============================================================================
 
+async def _warm_up_models() -> None:
+    """
+    Pre-load embedding model and Ollama weights into memory so the first user
+    chat request responds in ~10s not ~120s. Runs in the background at startup
+    and never blocks the server — every step is guarded and only logs on failure.
+    """
+    import logging as _log
+    _w = _log.getLogger("warmup")
+
+    # 1. Warm up sentence-transformers embedding model. embed_text() loads the
+    #    model synchronously, so run it in a thread — never block the event loop.
+    try:
+        from embedding_service import embed_text
+        await asyncio.to_thread(embed_text, "warm up")
+        _w.info("warmup: embedding model loaded OK")
+    except Exception as exc:  # noqa: BLE001
+        _w.warning("warmup: embedding model warm-up failed — %s", exc)
+
+    # 2. Ping Ollama to load Qwen weights into GPU/RAM (empty prompt = load only).
+    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    ollama_base = ollama_url.replace("/v1", "")
+    model = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
+    try:
+        async with _httpx.AsyncClient() as client:
+            await client.post(
+                f"{ollama_base}/api/generate",
+                json={
+                    "model": model,
+                    "prompt": "",          # empty prompt = just load weights
+                    "keep_alive": "10m",   # keep model in memory for 10 min
+                },
+                timeout=120.0,             # allow full load time
+            )
+        _w.info("warmup: Ollama model '%s' loaded into memory OK", model)
+    except Exception as exc:  # noqa: BLE001
+        _w.warning(
+            "warmup: Ollama warm-up failed (%s) — first chat request will be slow",
+            exc,
+        )
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     logger.info("SmartBiz AI API starting up...")
     init_db()
+
+    # Start model warm-up in background (non-blocking) to kill the cold-start delay.
+    asyncio.create_task(_warm_up_models())
+    logger.info("startup: model warm-up started in background")
+
+    # ── LLM provider startup check ────────────────────────────────────────────
+    use_local = os.environ.get("USE_LOCAL_LLM", "false").lower() == "true"
+    if use_local:
+        import httpx as _httpx
+        ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+        ollama_base = ollama_url.replace("/v1", "")
+        try:
+            r = _httpx.get(f"{ollama_base}/api/tags", timeout=3.0)
+            models = [m["name"] for m in r.json().get("models", [])]
+            if any("qwen2.5" in m for m in models):
+                logger.info(
+                    "startup: Ollama OK — qwen2.5:7b is available at %s",
+                    ollama_url
+                )
+            else:
+                logger.warning(
+                    "startup: Ollama is running but qwen2.5:7b NOT found. "
+                    "Run: ollama pull qwen2.5:7b"
+                )
+        except Exception:
+            logger.error(
+                "startup: Ollama is NOT running at %s. "
+                "SmartBiz AI chatbot will fall back to heuristics only. "
+                "Fix: open a terminal and run: ollama serve",
+                ollama_url
+            )
+    else:
+        groq_key = os.environ.get("GROQ_API_KEY", "")
+        if groq_key:
+            logger.info("startup: Groq API key found — using Llama 3.3-70B")
+        else:
+            logger.error(
+                "startup: GROQ_API_KEY not set in .env and USE_LOCAL_LLM=false. "
+                "Chatbot will not work. Set GROQ_API_KEY or set USE_LOCAL_LLM=true."
+            )
+
     # Brevo email configuration check — surfaces the most common setup miss.
     if email_service.is_configured():
         logger.info("Email: Brevo API configured — vendor PO emails enabled.")
@@ -106,11 +191,13 @@ async def lifespan(application: FastAPI):
         profile = profile_prompt_length()
         by_size = profile.get("sections_by_size") or []
         largest = f"{by_size[0][0]} ({by_size[0][1]} chars)" if by_size else "unknown"
+        _llm_label = ("qwen2.5:7b via Ollama (local)" if use_local
+                      else "llama-3.3-70b-versatile via Groq API")
         logger.info(
-            "SmartBiz AI starting — LLM: %s via Groq API | "
+            "SmartBiz AI starting — LLM: %s | "
             "OCR: EasyOCR + LayoutLMv3 via HuggingFace | "
             "Prompt: %d chars (~%d tokens). Largest section: %s",
-            "llama-3.3-70b-versatile",
+            _llm_label,
             profile["total_chars"], profile["estimated_tokens"], largest,
         )
     except Exception as e:  # noqa: BLE001

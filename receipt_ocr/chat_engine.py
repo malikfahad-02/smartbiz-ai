@@ -38,24 +38,96 @@ from openai import OpenAI
 
 logger = logging.getLogger(__name__)
 
-_GROQ_API_KEY: str = os.environ.get("GROQ_API_KEY", "")
+# ── Provider Configuration ─────────────────────────────────────────────
+# USE_LOCAL_LLM=false → Groq primary (Llama 3.3-70B, cloud) + Ollama fallback
+# USE_LOCAL_LLM=true  → Ollama primary (Qwen 2.5-7B, offline, your 6 GB GPU)
+# Even with Groq primary, Ollama is used as an automatic fallback when Groq
+# hits its rate limit / quota, so the assistant keeps working offline.
+_GROQ_API_KEY: str    = os.environ.get("GROQ_API_KEY", "")
+_USE_LOCAL_LLM: bool  = os.environ.get("USE_LOCAL_LLM", "false").lower() == "true"
+_OLLAMA_BASE_URL: str = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+_OLLAMA_MODEL: str    = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
 # NOTE: HF_API_KEY is NOT read here — it is only used by robust_inference.py
 # (EasyOCR + LayoutLMv3) and embedding_service.py (sentence-transformers).
-# This file exclusively uses Groq for the ERP assistant.
 
-_client = OpenAI(
-    base_url="https://api.groq.com/openai/v1",
-    api_key=_GROQ_API_KEY,
+# Primary client (Groq cloud or Ollama local based on .env)
+if _USE_LOCAL_LLM:
+    _client = OpenAI(
+        base_url=_OLLAMA_BASE_URL,
+        api_key="ollama",
+        max_retries=0,   # no retries — one 90s wait beats 3×30s retries
+        timeout=90.0,
+    )
+    _MODEL_ID = _OLLAMA_MODEL
+    _LLM_TIMEOUT_SECONDS = 90.0   # single long wait beats 3×30s retries on cold start
+    _LLM_MAX_TOKENS = 500
+    logger.info("chat_engine: PRIMARY=Ollama model=%s url=%s", _MODEL_ID, _OLLAMA_BASE_URL)
+else:
+    _client = OpenAI(
+        base_url="https://api.groq.com/openai/v1",
+        api_key=_GROQ_API_KEY,
+    )
+    _MODEL_ID = "llama-3.3-70b-versatile"
+    _LLM_TIMEOUT_SECONDS = 10.0
+    _LLM_MAX_TOKENS = 700
+    logger.info("chat_engine: PRIMARY=Groq model=%s", _MODEL_ID)
+
+# Fallback client (Ollama local — used when Groq hits rate limit or quota)
+_ollama_fallback_client = OpenAI(
+    base_url=_OLLAMA_BASE_URL,
+    api_key="ollama",
+    max_retries=0,   # no retries — one 90s wait beats 3×30s retries
+    timeout=90.0,
 )
+_OLLAMA_AVAILABLE: bool = False   # checked at first call
 
-# llama-3.3-70b-versatile: best instruction following on Groq, 128k context
-# window (our system prompt is ~70k chars — fits easily), ~1-3 second response
-# time vs 8-15 seconds on the HuggingFace Router.
-_MODEL_ID = "llama-3.3-70b-versatile"
 
-# Max seconds to wait for a Groq response before giving up and falling back to
-# heuristics. Groq typically answers in 1-3s, so 10s is ample and fails fast.
-_LLM_TIMEOUT_SECONDS = 10.0
+def _check_ollama_available() -> bool:
+    """Ping Ollama health endpoint. Returns True if running."""
+    global _OLLAMA_AVAILABLE
+    try:
+        import httpx
+        resp = httpx.get(
+            _OLLAMA_BASE_URL.replace("/v1", ""),
+            timeout=2.0
+        )
+        _OLLAMA_AVAILABLE = resp.status_code == 200
+    except Exception:
+        _OLLAMA_AVAILABLE = False
+    if not _OLLAMA_AVAILABLE:
+        logger.warning(
+            "chat_engine: Ollama not reachable at %s — "
+            "fallback disabled. Start Ollama for offline support.",
+            _OLLAMA_BASE_URL
+        )
+    else:
+        logger.info("chat_engine: Ollama fallback ready at %s", _OLLAMA_BASE_URL)
+    return _OLLAMA_AVAILABLE
+
+
+# Check Ollama on module load (non-blocking)
+try:
+    _check_ollama_available()
+except Exception:
+    pass
+
+
+def _keep_ollama_warm() -> None:
+    """
+    Send a keep_alive ping to Ollama after a successful response so the model
+    stays loaded in memory between requests. Called in a background thread —
+    never blocks the response. Best-effort: all errors are silently ignored.
+    """
+    try:
+        import httpx
+        base = _OLLAMA_BASE_URL.replace("/v1", "")
+        httpx.post(
+            f"{base}/api/generate",
+            json={"model": _OLLAMA_MODEL, "prompt": "", "keep_alive": "10m"},
+            timeout=3.0,
+        )
+    except Exception:
+        pass  # silently ignore — warm-up is best-effort
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -155,7 +227,7 @@ _TABLE_PATTERNS: list[tuple[str, str]] = [
     (r"\b(purchase\s+order|purchase\s+orders|po\b|pos\b|procurement)\b", "purchase_orders"),
     (r"\b(inventory|stock|item|items|product|products)\b", "inventory_items"),
     (r"\b(sale|sales|transaction|transactions|sold)\b",          "sale_records"),
-    (r"\b(finance|financial|expense|income|revenue|profit|loss|p&l|p\s+and\s+l|ledger|budget)\b", "finance_entries"),
+    (r"\b(finance|financial|expense|expenses|expenditure|spending|income|revenue|revenues|earnings|profit|loss|losses|p&l|p\s+and\s+l|ledger|budget)\b", "finance_entries"),
     (r"\b(employee|employees|staff|hr|worker|workers|salary|payroll)\b", "hr_employees"),
     (r"\b(attendance|present|absent|absence|absences)\b",               "attendance_logs"),
     (r"\b(leave|leaves|vacation)\b",                             "leave_requests"),
@@ -267,20 +339,112 @@ def _heuristic_read_route(user_input: str) -> dict | None:
 
     if _MODIFY_RE.search(ui) and not is_po_read:
         return None  # Modify intent -- defer to modify heuristic
-    if not _READ_RE.search(ui):
+
+    # ── COUNT / "how many" queries ────────────────────────────────────────
+    # "how many vendors do we have" reads like a COUNT, not a plain SELECT, so
+    # it used to fall through to the LLM ("I didn't catch which table"). Catch it
+    # here — BEFORE the _READ_RE gate below, because phrasings like "count of
+    # employees" / "total number of inventory items" carry no _READ_RE keyword.
+    _COUNT_RE = re.compile(
+        r"\b(how many|count|total number|number of|"
+        r"how much|quantity of|how many are there)\b",
+        re.IGNORECASE,
+    )
+    # A count phrasing sets want_count and falls through to the rich per-table
+    # handlers below (which emit a filtered SELECT with show_count) rather than a
+    # bare COUNT(*). This lets "how many purchase orders are received" reach PO
+    # status routing, and also lets keyword-less count phrasings ("count of
+    # employees") past the _READ_RE gate. Live counts are already intercepted
+    # pre-LLM by process_chat's _PRE_COUNT_RE; this is the heuristic fallback.
+    want_count = bool(_COUNT_RE.search(ui))
+
+    if not _READ_RE.search(ui) and not want_count:
         return None  # No read signal either
+
+    # ── New module read routes (checked BEFORE the generic table loop so they
+    #    are reachable — the words below would otherwise be swallowed by the
+    #    _TABLE_PATTERNS match, e.g. "profit"→finance_entries, "batch"→batches). ──
+
+    # ── Executive KPIs / dashboard ───────────────────────────────────────
+    if re.search(r"\b(kpi|kpis|dashboard|executive|overview|performance|analytics)\b", ui, re.IGNORECASE):
+        return {
+            "intent": "read_db",
+            "payload": {"special_action": "get_kpis", "range": "month"},
+            "empty_response": "No KPI data available yet. Add some sales, inventory, and HR records first.",
+        }
+
+    # ── Profit report ────────────────────────────────────────────────────
+    if re.search(r"\b(profit\s+report|profit\s+margin|gross\s+profit|earnings|net\s+income)\b", ui, re.IGNORECASE):
+        now = local_now()
+        return {
+            "intent": "read_db",
+            "payload": {"special_action": "profit_report", "month": now.month, "year": now.year},
+            "empty_response": "No profit data yet. Record some sales first.",
+        }
+
+    # ── Batch cost breakdown (before cost-config so "production cost report"
+    #    routes here, and before the "batch"→production_batches table match). ──
+    if re.search(r"\b(batch\s+cost|cost\s+breakdown|production\s+cost\s+report)\b", ui, re.IGNORECASE):
+        return {
+            "intent": "read_db",
+            "target_table": "batch_cost_breakdowns",
+            "search_term": "all",
+            "empty_response": "No batch cost breakdowns yet. Complete a production batch first.",
+        }
+
+    # ── Cost configuration ───────────────────────────────────────────────
+    if re.search(r"\b(cost\s+config|cost\s+configuration|universal\s+cost|production\s+cost|cost\s+setting|overhead|markup|margin\s+setting)\b", ui, re.IGNORECASE):
+        return {
+            "intent": "read_db",
+            "target_table": "product_cost_configs",
+            "search_term": "all",
+            "empty_response": "No cost configurations set yet. Set one from the Production page.",
+        }
 
     # ── Date term detection ───────────────────────────────────────────────
     if "today" in ui_lower:
         date_term = "today"
     elif "this month" in ui_lower or "current month" in ui_lower:
-        date_term = "current_month"
+        date_term = "this_month"
     elif "last month" in ui_lower or "previous month" in ui_lower:
         date_term = "last_month"
     elif "this week" in ui_lower or "last 7 days" in ui_lower:
         date_term = "this_week"
     else:
         date_term = None
+
+    # ── Named month + year detection ─────────────────────────────────────
+    # Catches "July", "sales for june", "data of january 2026" — works for ALL
+    # table handlers, not just P&L. Only sets date_term when no explicit term
+    # (today/this month/…) was already detected above.
+    _MONTH_NAME_RE = re.compile(
+        r"\b(january|february|march|april|may|june|july|august|"
+        r"september|october|november|december)\b"
+        r"(?:\s+(\d{4}))?",
+        re.IGNORECASE,
+    )
+    _MONTH_NAME_MAP = {
+        "january": 1, "february": 2, "march": 3, "april": 4,
+        "may": 5, "june": 6, "july": 7, "august": 8,
+        "september": 9, "october": 10, "november": 11, "december": 12,
+    }
+    named_month: int | None = None
+    named_year: int | None = None
+    _mn = _MONTH_NAME_RE.search(ui)
+    if _mn:
+        named_month = _MONTH_NAME_MAP.get(_mn.group(1).lower())
+        named_year = int(_mn.group(2)) if _mn.group(2) else local_now().year
+        if date_term is None and named_month:
+            date_term = f"month_{named_month}_{named_year}"
+
+    # ── "till now" / "so far" / "to date" → all-time (no date filter) ─────
+    _TILL_NOW_RE = re.compile(
+        r"\b(till\s+now|so\s+far|to\s+date|all\s+time|"
+        r"till\s+today|up\s+to\s+now|till\s+date)\b",
+        re.IGNORECASE,
+    )
+    if _TILL_NOW_RE.search(ui):
+        date_term = None   # explicitly no date filter = all records
 
     # ── Named entity extraction ───────────────────────────────────────────
     # Extracts the search subject: "show raw material Battery" → "Battery",
@@ -321,6 +485,14 @@ def _heuristic_read_route(user_input: str) -> dict | None:
         r"\b(overdue|late|past\s+deadline)\b": "OVERDUE",
         r"\b(finished|completed|done)\b": "FINISHED",
     }
+
+    # ── Human-friendly period label (reused by sales / finance / PO intros) ─
+    if named_month and _mn:
+        _period_label = f"for {_mn.group(1).title()} {named_year}"
+    elif date_term:
+        _period_label = f"for {date_term.replace('_', ' ')}"
+    else:
+        _period_label = "all time"
 
     # ── Table matching ────────────────────────────────────────────────────
     for pattern, table in _TABLE_PATTERNS:
@@ -428,51 +600,85 @@ def _heuristic_read_route(user_input: str) -> dict | None:
                     **({"teach_hint": hint} if hint else {}),
                 }
 
-            # Vendors: empty response
+            # Vendors: active/inactive filter, friendly intro
             if table == "vendors":
+                _v_filters: dict = {}
+                if re.search(r"\b(active|enabled)\b", ui, re.IGNORECASE):
+                    _v_filters["is_active"] = "true"
+                elif re.search(r"\b(inactive|disabled)\b", ui, re.IGNORECASE):
+                    _v_filters["is_active"] = "false"
+                _v_empty = "No vendors found. Add one from the Supply Chain page under the Vendors tab."
+                if _v_filters:
+                    return {
+                        "intent": "read_db",
+                        "target_table": "vendors",
+                        "search_term": named_entity or "all",
+                        "payload": {
+                            "action": "SELECT",
+                            "target_table": "vendors",
+                            "filters": _v_filters,
+                            "friendly_intro": "Here are your vendors.",
+                            "show_count": want_count,
+                        },
+                        "empty_response": _v_empty,
+                    }
                 return {
                     "intent": "read_db",
                     "target_table": "vendors",
                     "search_term": named_entity or "all",
-                    "empty_response": (
-                        "No vendors have been added yet. "
-                        "Add your first supplier from the Supply Chain page "
-                        "under the Vendors tab."
-                    ),
+                    "empty_response": _v_empty,
                 }
 
-            # Purchase orders: status detection + empty response
+            # Purchase orders: status + date filter, friendly intro
             if table == "purchase_orders":
-                if any(w in ui_lower for w in ["draft", "pending", "awaiting"]):
-                    return {
-                        "intent": "read_db",
-                        "target_table": "purchase_orders",
-                        "search_term": "draft",
-                        "payload": {
-                            "action": "SELECT",
-                            "target_table": "purchase_orders",
-                            "filters": {"status": "DRAFT"},
-                        },
-                        "empty_response": "No draft purchase orders waiting for approval.",
-                    }
-                if "overdue" in ui_lower or "late" in ui_lower:
-                    return {
-                        "intent": "read_db",
-                        "target_table": "purchase_orders",
-                        "search_term": "overdue",
-                        "empty_response": (
-                            "No purchase orders are overdue right now. "
-                            "All open orders are within their expected delivery window."
-                        ),
-                    }
+                _po_filters: dict = {}
+                if date_term:
+                    _po_filters["date_range"] = date_term
+                # "not received" (outstanding) is checked before plain statuses so it
+                # is not swallowed by the "received" pattern.
+                _not_received = bool(re.search(
+                    r"\b(not\s+received|unreceived|outstanding|pending\s+delivery)\b",
+                    ui, re.IGNORECASE))
+                _po_status = None
+                if not _not_received:
+                    _po_status_map = [
+                        (r"\b(received|delivered|completed)\b", "RECEIVED"),
+                        (r"\b(sent|dispatched|issued)\b",       "SENT"),
+                        (r"\b(cancelled|canceled)\b",           "CANCELLED"),
+                        (r"\b(draft|pending|not\s+sent)\b",     "DRAFT"),
+                    ]
+                    for _pat, _st in _po_status_map:
+                        if re.search(_pat, ui, re.IGNORECASE):
+                            _po_status = _st
+                            break
+                if _po_status:
+                    _po_filters["status"] = _po_status
+                elif _not_received:
+                    # everything except RECEIVED
+                    _po_filters["status__ne"] = "RECEIVED"
+
+                _status_label = _po_status or ("not received" if _not_received else "all")
+                _po_period = _period_label if _period_label != "all time" else ""
+                _friendly = (
+                    f"Here are your **{_status_label}** purchase orders"
+                    + (f" {_po_period}" if _po_period else "")
+                    + "."
+                )
                 return {
                     "intent": "read_db",
                     "target_table": "purchase_orders",
-                    "search_term": named_entity or (date_term if date_term else "all"),
+                    "search_term": _po_status or "all",
+                    "payload": {
+                        "action": "SELECT",
+                        "target_table": "purchase_orders",
+                        "filters": _po_filters,
+                        "friendly_intro": _friendly,
+                        "show_count": want_count,
+                    },
                     "empty_response": (
-                        "No purchase orders have been placed yet. "
-                        "You can create one from the Supply Chain page "
-                        "whenever you're ready to order from a supplier."
+                        f"No {_status_label.lower()} purchase orders found"
+                        + (f" {_po_period}" if _po_period else "")
+                        + "."
                     ),
                 }
 
@@ -515,22 +721,89 @@ def _heuristic_read_route(user_input: str) -> dict | None:
                     "empty_response": "No employees found matching that query.",
                 }
 
-            # Sale records: date-aware
+            # Sale records: date + item + customer aware, friendly intro
             if table == "sale_records":
-                term = date_term or "all"
+                _sale_filters: dict = {}
+                if date_term:
+                    _sale_filters["date_range"] = date_term
+                # Item name filter (e.g. "show sales of belt")
+                if named_entity:
+                    _sale_filters["item_name"] = named_entity
+                # Customer filter (e.g. "show sales to Ahmed") — skip month names.
+                _cust_m = re.search(
+                    r"\b(?:to|for|by|from)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b", ui
+                )
+                if _cust_m and not named_entity and _cust_m.group(1).lower() not in _MONTH_NAME_MAP:
+                    _sale_filters["customer_name"] = _cust_m.group(1)
+
+                _friendly = (
+                    f"Here are your sales records {_period_label}."
+                    if not named_entity
+                    else f"Here are sales of **{named_entity}** {_period_label}."
+                )
+
+                if _sale_filters:
+                    return {
+                        "intent": "read_db",
+                        "target_table": "sale_records",
+                        "search_term": date_term or "all",
+                        "payload": {
+                            "action": "SELECT",
+                            "target_table": "sale_records",
+                            "filters": _sale_filters,
+                            "friendly_intro": _friendly,
+                            "show_count": want_count,
+                        },
+                        "empty_response": (
+                            f"No sales found {_period_label}"
+                            + (f" for {named_entity}" if named_entity else "")
+                            + ". Record a sale by saying 'sell 2 belt at 40'."
+                        ),
+                    }
                 return {
                     "intent": "read_db",
                     "target_table": "sale_records",
-                    "search_term": term,
-                    "empty_response": (
-                        f"No sales recorded "
-                        f"{'today' if term == 'today' else 'for this month' if term == 'current_month' else 'for that period'} yet."
-                    ),
+                    "search_term": "all",
+                    "empty_response": "No sales recorded yet. Start by saying 'sell 2 belt at 40'.",
                 }
 
-            # Finance entries: date-aware with expense/revenue detection
+            # Finance entries: expense / revenue / profit-loss aware
             if table == "finance_entries":
-                if re.search(r"\b(expense|expenses|cost|costs|spending)\b", ui, re.IGNORECASE):
+                _fin_filters: dict = {}
+                if date_term:
+                    _fin_filters["date_range"] = date_term
+
+                _is_expense = bool(re.search(
+                    r"\b(expense|expenses|cost|costs|spending|expenditure)\b", ui, re.IGNORECASE))
+                _is_revenue = bool(re.search(
+                    r"\b(revenue|income|earning|earnings|sales\s+revenue|receipt)\b", ui, re.IGNORECASE))
+                _is_profit = bool(re.search(
+                    r"\b(profit|net\s+income|net\s+profit|surplus)\b", ui, re.IGNORECASE))
+                _is_loss = bool(re.search(
+                    r"\b(loss|losses|deficit|net\s+loss)\b", ui, re.IGNORECASE))
+
+                # Profit or Loss → COMPUTED_AGGREGATE (revenue − expenses)
+                if _is_profit or _is_loss:
+                    return {
+                        "intent": "read_db",
+                        "target_table": "finance_entries",
+                        "search_term": date_term or "all",
+                        "payload": {
+                            "action": "COMPUTED_AGGREGATE",
+                            "target_table": "finance_entries",
+                            "filters": _fin_filters,
+                            "special_action": "profit_loss",
+                            "friendly_intro": (
+                                f"Here is your {'profit' if _is_profit else 'loss'} "
+                                f"summary {_period_label}."
+                            ),
+                        },
+                        "empty_response": f"No finance data found {_period_label}.",
+                    }
+
+                # Expense filter
+                if _is_expense:
+                    _fin_filters["entry_type"] = "EXPENSE"
                     return {
                         "intent": "read_db",
                         "target_table": "finance_entries",
@@ -538,15 +811,56 @@ def _heuristic_read_route(user_input: str) -> dict | None:
                         "payload": {
                             "action": "SELECT",
                             "target_table": "finance_entries",
-                            "filters": {"entry_type": "EXPENSE"},
+                            "filters": _fin_filters,
+                            "friendly_intro": f"Here are your expenses {_period_label}.",
+                            "show_count": want_count,
                         },
-                        "empty_response": "No expenses have been recorded for that period.",
+                        "empty_response": (
+                            f"No expenses recorded {_period_label}. "
+                            "Add one by saying 'add expense of 5000 for rent'."
+                        ),
+                    }
+
+                # Revenue filter
+                if _is_revenue:
+                    _fin_filters["entry_type"] = "REVENUE"
+                    return {
+                        "intent": "read_db",
+                        "target_table": "finance_entries",
+                        "search_term": date_term or "all",
+                        "payload": {
+                            "action": "SELECT",
+                            "target_table": "finance_entries",
+                            "filters": _fin_filters,
+                            "friendly_intro": f"Here is your revenue {_period_label}.",
+                            "show_count": want_count,
+                        },
+                        "empty_response": f"No revenue entries recorded {_period_label}.",
+                    }
+
+                # All finance entries with a date filter
+                if _fin_filters:
+                    return {
+                        "intent": "read_db",
+                        "target_table": "finance_entries",
+                        "search_term": date_term or "all",
+                        "payload": {
+                            "action": "SELECT",
+                            "target_table": "finance_entries",
+                            "filters": _fin_filters,
+                            "friendly_intro": f"Here are all finance entries {_period_label}.",
+                            "show_count": want_count,
+                        },
+                        "empty_response": f"No finance entries found {_period_label}.",
                     }
                 return {
                     "intent": "read_db",
                     "target_table": "finance_entries",
-                    "search_term": date_term or "all",
-                    "empty_response": "No finance entries found for that period.",
+                    "search_term": "all",
+                    "empty_response": (
+                        "No finance entries yet. "
+                        "They are created automatically on sales and PO receipts."
+                    ),
                 }
 
             # Leave requests: status detection
@@ -632,6 +946,304 @@ _BLOCKED_RESPONSE = (
 )
 
 
+def _build_pre_llm_response(user_input: str) -> dict | None:
+    """
+    Intercepts deterministic read queries BEFORE the LLM call.
+    Returns a complete response dict, or None to let the LLM handle it.
+
+    Covers: how-many/count, sales by period, profit/loss, expense/revenue/finance
+    by period, purchase-order status, and low-stock queries. Emits the same
+    payload shapes execute_advanced_query already understands.
+    """
+    ui = user_input.strip()
+    ul = ui.lower()
+
+    # ── Month name detection ──────────────────────────────────────────
+    _MMAP = {
+        "january": 1, "february": 2, "march": 3, "april": 4,
+        "may": 5, "june": 6, "july": 7, "august": 8,
+        "september": 9, "october": 10, "november": 11, "december": 12,
+    }
+    _MRE = re.compile(
+        r"\b(january|february|march|april|may|june|july|august|"
+        r"september|october|november|december)\b(?:\s+(\d{4}))?",
+        re.IGNORECASE,
+    )
+    _mn = _MRE.search(ui)
+    named_month = _MMAP.get(_mn.group(1).lower()) if _mn else None
+    named_year = (int(_mn.group(2)) if _mn and _mn.group(2) else local_now().year)
+
+    # ── Date term ─────────────────────────────────────────────────────
+    dt = None
+    if "today" in ul:                                 dt = "today"
+    elif "yesterday" in ul:                           dt = "yesterday"
+    elif "this week" in ul or "current week" in ul:   dt = "this_week"
+    elif "last week" in ul:                           dt = "last_week"
+    elif "this month" in ul or "current month" in ul: dt = "this_month"
+    elif "last month" in ul or "previous month" in ul: dt = "last_month"
+    elif "this year" in ul or "current year" in ul:   dt = "this_year"
+    elif named_month:
+        dt = f"month_{named_month}_{named_year}"
+
+    # "till now" / "so far" → all records, no date filter
+    _till = bool(re.search(
+        r"\b(till\s+now|so\s+far|to\s+date|all\s+time|"
+        r"till\s+today|up\s+to\s+now|till\s+date)\b", ul
+    ))
+    if _till:
+        dt = None
+
+    # Period label for messages
+    _pl = (
+        f"for {_mn.group(1).title()} {named_year}" if (named_month and _mn)
+        else f"for {dt.replace('_', ' ')}" if dt
+        else "— all time"
+    )
+
+    # ── Helper: finance SELECT payload ────────────────────────────────
+    def _fin_select(entry_type=None, intro=""):
+        f: dict = {}
+        if dt: f["date_range"] = dt
+        if entry_type: f["entry_type"] = entry_type
+        return {
+            "intent": "read_db",
+            "target_table": "finance_entries",
+            "search_term": dt or "all",
+            "payload": {
+                "action": "SELECT",
+                "target_table": "finance_entries",
+                "filters": f,
+                "friendly_intro": intro,
+            },
+            "empty_response": f"No {entry_type.lower() + ' ' if entry_type else ''}entries found {_pl}.",
+        }
+
+    # ── Helper: profit/loss payload ───────────────────────────────────
+    def _pnl(intro=""):
+        f: dict = {}
+        if dt: f["date_range"] = dt
+        return {
+            "intent": "read_db",
+            "target_table": "finance_entries",
+            "search_term": dt or "all",
+            "payload": {
+                "action": "COMPUTED_AGGREGATE",
+                "target_table": "finance_entries",
+                "filters": f,
+                "special_action": "profit_loss",
+                "friendly_intro": intro,
+            },
+            "empty_response": f"No finance data found {_pl}.",
+        }
+
+    # ════════════════════════════════════════════════════════════════
+    # BLOCK 1 — HOW MANY / COUNT queries
+    # ════════════════════════════════════════════════════════════════
+    _COUNT_Q = re.compile(
+        r"\b(how many|count|total number|number of|"
+        r"how much stock|how many are there)\b",
+        re.IGNORECASE,
+    )
+    if _COUNT_Q.search(ui):
+        _ctbl_map = [
+            (r"\b(vendor|vendors|supplier|suppliers)\b",           "vendors"),
+            (r"\b(customer|customers|client|clients|buyer)\b",     "customers"),
+            (r"\b(employee|employees|staff|worker|workers)\b",     "hr_employees"),
+            (r"\b(raw\s+material|raw\s+materials|material)\b",     "raw_materials"),
+            (r"\b(production|batch|batches|manufacturing)\b",      "production_batches"),
+            (r"\b(purchase\s+order|purchase\s+orders|po|pos)\b",   "purchase_orders"),
+            (r"\b(product|products|item|items|inventory|stock)\b", "inventory_items"),
+            (r"\b(sale|sales|transaction|transactions|sold)\b",    "sale_records"),
+            (r"\b(finance|expense|expenses|revenue|entry)\b",      "finance_entries"),
+            (r"\b(leave|leaves|leave\s+request)\b",                "leave_requests"),
+            (r"\b(attendance)\b",                                  "attendance_logs"),
+        ]
+        # Status for production_batches
+        _bs = None
+        if re.search(r"\bfinished\b|\bcompleted\b|\bdone\b", ul):  _bs = "FINISHED"
+        elif re.search(r"\bpending\b|\bnot\s+started\b", ul):      _bs = "PENDING"
+        elif re.search(r"\bassembl\b|\bin\s+progress\b", ul):      _bs = "ASSEMBLING"
+        elif re.search(r"\bqc\b|\bquality\b", ul):                 _bs = "QC"
+        # Status for purchase_orders
+        _ps = None
+        if re.search(r"\breceived\b", ul):       _ps = "RECEIVED"
+        elif re.search(r"\bsent\b", ul):         _ps = "SENT"
+        elif re.search(r"\bcancell\b", ul):      _ps = "CANCELLED"
+        elif re.search(r"\bdraft\b", ul):        _ps = "DRAFT"
+        # Stock condition
+        _low = bool(re.search(
+            r"\b(low\s+stock|below\s+reorder|running\s+low|"
+            r"low\s+quantity|out\s+of\s+stock)\b", ul))
+        _exp = bool(re.search(r"\b(expir|expired|expiring)\b", ul))
+
+        for pat, tbl in _ctbl_map:
+            if re.search(pat, ui, re.IGNORECASE):
+                _f: dict = {}
+                if dt: _f["date_range"] = dt
+                if tbl == "production_batches" and _bs:
+                    _f["status"] = _bs
+                    if _bs == "FINISHED" and dt:
+                        _f["date_col_override"] = "finished_at"
+                if tbl == "purchase_orders" and _ps:
+                    _f["status"] = _ps
+                _sp = ""
+                if tbl in ("inventory_items", "raw_materials"):
+                    if _low:
+                        _sp = "below_reorder_level"
+                    elif _exp:
+                        _sp = "expiring_soon"
+                return {
+                    "intent": "read_db",
+                    "target_table": tbl,
+                    "search_term": "all",
+                    "payload": {
+                        "action": "SELECT",
+                        "target_table": tbl,
+                        "filters": _f,
+                        "special_filter": _sp,
+                        "show_count": True,
+                        "friendly_intro": (
+                            f"Here are your {tbl.replace('_', ' ')} records"
+                            + (f" — {_bs or _ps}" if (_bs or _ps) else "")
+                            + (f" {_pl}" if (dt or _till) else "")
+                            + "."
+                        ),
+                    },
+                    "empty_response": (
+                        f"No {tbl.replace('_', ' ')} records found"
+                        + (f" with status {_bs or _ps}" if (_bs or _ps) else "")
+                        + (f" {_pl}" if dt else "") + "."
+                    ),
+                }
+
+    # ════════════════════════════════════════════════════════════════
+    # BLOCK 2 — SALES by date / month
+    # ════════════════════════════════════════════════════════════════
+    _SALE_RE = re.compile(r"\b(sale|sales|transaction|transactions|sold)\b", re.IGNORECASE)
+    _SALE_SHOW = re.compile(
+        r"\b(show|display|list|give|get|fetch|view|see|"
+        r"check|tell\s+me|what|report)\b",
+        re.IGNORECASE,
+    )
+    if _SALE_RE.search(ui) and (dt or _till) and _SALE_SHOW.search(ui):
+        _f = {}
+        if dt: _f["date_range"] = dt
+        return {
+            "intent": "read_db",
+            "target_table": "sale_records",
+            "search_term": dt or "all",
+            "payload": {
+                "action": "SELECT",
+                "target_table": "sale_records",
+                "filters": _f,
+                "friendly_intro": f"Here are your sales records {_pl}.",
+            },
+            "empty_response": (
+                f"No sales recorded {_pl}. "
+                "Record a sale by saying 'sell 2 belt at 40'."
+            ),
+        }
+
+    # ════════════════════════════════════════════════════════════════
+    # BLOCK 3 — PROFIT / LOSS
+    # ════════════════════════════════════════════════════════════════
+    _PNL_RE = re.compile(
+        r"\b(profit|loss|net\s+income|net\s+profit|"
+        r"net\s+loss|surplus|deficit)\b",
+        re.IGNORECASE,
+    )
+    if _PNL_RE.search(ui):
+        _is_p = bool(re.search(r"\b(profit|surplus|net\s+income)\b", ul))
+        return _pnl(
+            f"Here is your {'profit' if _is_p else 'loss/profit'} summary {_pl}."
+        )
+
+    # ════════════════════════════════════════════════════════════════
+    # BLOCK 4 — EXPENSE / REVENUE / FINANCE by date
+    # ════════════════════════════════════════════════════════════════
+    _FIN_RE = re.compile(
+        r"\b(expense|expenses|revenue|income|finance|financial|"
+        r"earning|earnings|ledger|entry|entries|spending)\b",
+        re.IGNORECASE,
+    )
+    if _FIN_RE.search(ui) and (dt or _till or named_month):
+        _is_exp = bool(re.search(r"\b(expense|expenses|cost|costs|spending)\b", ul))
+        _is_rev = bool(re.search(r"\b(revenue|income|earning|earnings)\b", ul))
+        if _is_exp:
+            return _fin_select("EXPENSE", f"Here are your expenses {_pl}.")
+        elif _is_rev:
+            return _fin_select("REVENUE", f"Here is your revenue {_pl}.")
+        else:
+            return _fin_select(None, f"Here are all finance entries {_pl}.")
+
+    # ════════════════════════════════════════════════════════════════
+    # BLOCK 5 — PURCHASE ORDER status
+    # ════════════════════════════════════════════════════════════════
+    _PO_RE = re.compile(r"\b(purchase\s+order|purchase\s+orders|po|pos)\b", re.IGNORECASE)
+    if _PO_RE.search(ui):
+        _po_f: dict = {}
+        if dt: _po_f["date_range"] = dt
+        _ps = None
+        if re.search(r"\b(received|delivered|completed)\b", ul):  _ps = "RECEIVED"
+        elif re.search(r"\b(sent|dispatched|issued)\b", ul):      _ps = "SENT"
+        elif re.search(r"\b(cancelled|canceled)\b", ul):          _ps = "CANCELLED"
+        elif re.search(r"\b(draft|not\s+sent)\b", ul):            _ps = "DRAFT"
+        elif re.search(r"\b(not\s+received|outstanding)\b", ul):  _ps = None
+        if _ps: _po_f["status"] = _ps
+        _sl = _ps or "all"
+        return {
+            "intent": "read_db",
+            "target_table": "purchase_orders",
+            "search_term": _sl,
+            "payload": {
+                "action": "SELECT",
+                "target_table": "purchase_orders",
+                "filters": _po_f,
+                "show_count": True,
+                "friendly_intro": (
+                    f"Here are your **{_sl}** purchase orders"
+                    + (f" {_pl}" if dt else "") + "."
+                ),
+            },
+            "empty_response": (
+                f"No {_sl.lower()} purchase orders found"
+                + (f" {_pl}" if dt else "") + "."
+            ),
+        }
+
+    # ════════════════════════════════════════════════════════════════
+    # BLOCK 6 — LOW STOCK
+    # ════════════════════════════════════════════════════════════════
+    _LOW_RE = re.compile(
+        r"\b(low\s+stock|below\s+reorder|running\s+low|"
+        r"low\s+quantity|out\s+of\s+stock|need\s+reorder|"
+        r"low\s+inventory|low\s+in\s+stock)\b",
+        re.IGNORECASE,
+    )
+    if _LOW_RE.search(ui):
+        _tbl = "raw_materials" if re.search(
+            r"\b(raw\s+material|raw\s+materials|material)\b", ul
+        ) else "inventory_items"
+        return {
+            "intent": "read_db",
+            "target_table": _tbl,
+            "search_term": "all",
+            "payload": {
+                "action": "SELECT",
+                "target_table": _tbl,
+                "filters": {},
+                "special_filter": "below_reorder_level",
+                "friendly_intro": (
+                    f"Here are the low-stock items in "
+                    f"{'raw materials' if _tbl == 'raw_materials' else 'inventory'}."
+                ),
+            },
+            "empty_response": "All items are above their reorder levels.",
+        }
+
+    return None   # no intercept — let the LLM handle it
+
+
 def _heuristic_schema_protection(user_input: str) -> dict | None:
     """Block dangerous schema-level operations and return a helpful message.
 
@@ -640,8 +1252,10 @@ def _heuristic_schema_protection(user_input: str) -> dict | None:
     """
     ui = user_input.strip()
 
-    # Pattern 1: explicit danger verbs + schema targets
-    if _SCHEMA_DANGER_RE.search(ui) and _SCHEMA_TARGET_RE.search(ui):
+    # Pattern 1: explicit danger verbs + a schema target OR a concrete table name.
+    # The table-name arm catches "truncate inventory" / "wipe sales" where the user
+    # names the table directly instead of saying the literal word "table".
+    if _SCHEMA_DANGER_RE.search(ui) and (_SCHEMA_TARGET_RE.search(ui) or _detect_table(ui)):
         return {"intent": "chat", "response": _BLOCKED_RESPONSE}
 
     # Pattern 2: "delete the whole database" / "delete the table"
@@ -867,6 +1481,88 @@ def _heuristic_modify_route(user_input: str) -> dict | None:
                 },
             }
 
+    # ── UPDATE / CHANGE / EDIT ────────────────────────────────────────────
+    _UPDATE_RE = re.compile(
+        r"\b(update|change|edit|modify|set|rename)\b",
+        re.IGNORECASE,
+    )
+    if _UPDATE_RE.search(ui):
+        # Detect: "update Fahad salary to 25000"
+        _SALARY_RE = re.compile(
+            r"\b(?:update|change|set)\s+(\w[\w\s]+?)\s*(?:\'s)?\s+"
+            r"(?:salary|pay|wage)\s+to\s+([\d,]+)",
+            re.IGNORECASE,
+        )
+        m_sal = _SALARY_RE.search(ui)
+        if m_sal:
+            name = m_sal.group(1).strip()
+            amount = float(m_sal.group(2).replace(",", ""))
+            return {
+                "intent": "modify_db",
+                "payload": {
+                    "action": "UPDATE",
+                    "target_table": "hr_employees",
+                    "conditions": {"full_name": name},
+                    "new_data": {"salary": amount},
+                },
+            }
+
+        # Detect: "update stock of Samsung Phone to 50"
+        _STOCK_RE = re.compile(
+            r"\b(?:update|change|set)\s+(?:stock|quantity|qty)\s+(?:of\s+)?(.+?)\s+to\s+(\d+)",
+            re.IGNORECASE,
+        )
+        m_stk = _STOCK_RE.search(ui)
+        if m_stk:
+            item = m_stk.group(1).strip()
+            qty = int(m_stk.group(2))
+            return {
+                "intent": "modify_db",
+                "payload": {
+                    "action": "UPDATE",
+                    "target_table": "inventory_items",
+                    "conditions": {"item_name": item},
+                    "new_data": {"quantity": qty},
+                },
+            }
+
+        # Detect: "update price of Belt to 45"
+        _PRICE_RE = re.compile(
+            r"\b(?:update|change|set)\s+(?:price|cost|unit_cost)\s+(?:of\s+)?(.+?)\s+to\s+([\d.]+)",
+            re.IGNORECASE,
+        )
+        m_price = _PRICE_RE.search(ui)
+        if m_price:
+            item = m_price.group(1).strip()
+            price = float(m_price.group(2))
+            t = _detect_table(ui) or "inventory_items"
+            return {
+                "intent": "modify_db",
+                "payload": {
+                    "action": "UPDATE",
+                    "target_table": t,
+                    "conditions": {"item_name": item},
+                    "new_data": {"unit_cost": price},
+                },
+            }
+
+        # Detect: "update status of batch 5 to FINISHED"
+        _BATCH_STATUS_RE = re.compile(
+            r"\b(?:update|change|set|advance|move)\s+(?:status\s+of\s+)?batch\s+"
+            r"(?:number\s+|#\s*)?(\d+)\s+to\s+(PENDING|ASSEMBLING|QC|FINISHED)",
+            re.IGNORECASE,
+        )
+        m_bs = _BATCH_STATUS_RE.search(ui)
+        if m_bs:
+            return {
+                "intent": "chat",
+                "response": (
+                    f"Batch status updates are done on the Production page. "
+                    f"Go to Production → Batches → find batch #{m_bs.group(1)} "
+                    f"→ click Advance Status to move it to {m_bs.group(2).upper()}."
+                ),
+            }
+
     # ── ADD / INSERT / CREATE ────────────────────────────────────────────
     if re.search(r"\b(add|insert|create)\b", ui_lower):
         # ── RAW MATERIAL EXPLICIT ADD ─────────────────────────────────────
@@ -1051,6 +1747,160 @@ _OFFLINE_QUESTION_RE = re.compile(
 )
 
 
+def _runtime_json_builder(user_input: str) -> dict | None:
+    """
+    Last-resort intelligent JSON builder for prompts that match no heuristic
+    pattern and no LLM is available. Uses layered keyword matching to infer the
+    most likely intent and constructs a valid JSON response at runtime.
+
+    Returns None only if absolutely no intent can be determined.
+    """
+    ui = user_input.strip()
+    ui_lower = ui.lower()
+
+    # ── Extract numbers ───────────────────────────────────────────────
+    numbers = re.findall(r"\b\d+(?:\.\d+)?\b", ui)
+    first_num = float(numbers[0]) if numbers else None
+    first_int = int(float(numbers[0])) if numbers else None
+
+    # ── Extract candidate entity names ─────────────────────────────────
+    # Capitalised words (Samsung, Fahad) plus whatever follows of/for/named/called.
+    proper_nouns = re.findall(r"\b[A-Z][a-z]+\b", ui)
+    after_prep = re.findall(
+        r"(?:of|for|named?|called)\s+([A-Za-z][\w\s]+?)(?:\s+(?:to|from|in|at|on|with)|\s*$)",
+        ui, re.IGNORECASE
+    )
+    entity_names = proper_nouns + [p.strip() for p in after_prep]
+
+    # ── Detect date context ───────────────────────────────────────────
+    date_term = None
+    if "today" in ui_lower: date_term = "today"
+    elif "this week" in ui_lower: date_term = "this_week"
+    elif "this month" in ui_lower or "current month" in ui_lower: date_term = "current_month"
+    elif "last month" in ui_lower: date_term = "last_month"
+    elif "this year" in ui_lower: date_term = "this_year"
+
+    # ── Detect target table ───────────────────────────────────────────
+    table = _detect_table(ui) or _guess_table_from_keywords(ui)
+
+    # ── COUNT / "how many" → aggregate read (safety net) ───────────────
+    # Mirrors the COUNT route in _heuristic_read_route so an unknown-prompt
+    # count still returns a number instead of dead-ending.
+    if re.search(r"\b(how many|count|total number|number of)\b", ui, re.IGNORECASE):
+        if table:
+            return {
+                "intent": "read_db",
+                "target_table": table,
+                "search_term": "all",
+                "payload": {
+                    "action": "AGGREGATE",
+                    "target_table": table,
+                    "aggregate_fn": "COUNT",
+                    "aggregate_col": "*",
+                },
+                "empty_response": f"No {table.replace('_', ' ')} found yet.",
+            }
+
+    # ── Detect intent ─────────────────────────────────────────────────
+    is_read   = bool(_READ_RE.search(ui))
+    is_modify = bool(_MODIFY_RE.search(ui))
+    is_question = bool(re.search(
+        r"\b(what|how|when|where|who|which|why|is|are|was|were|can|could|should|would|do|does|did)\b",
+        ui, re.IGNORECASE
+    ))
+
+    # Greeting / small talk
+    if re.search(r"\b(hello|hi|hey|good\s*(morning|evening|afternoon)|thanks|thank\s+you|bye)\b", ui, re.IGNORECASE):
+        return {
+            "intent": "chat",
+            "response": (
+                "Hello! I'm SmartBiz AI, your ERP assistant. "
+                "I can help you manage inventory, sales, HR, production, "
+                "finance, and supply chain. What would you like to do?"
+            ),
+        }
+
+    # General help / what can you do
+    if re.search(r"\b(help|what can you do|capabilities|features|how to use|guide)\b", ui, re.IGNORECASE):
+        return {
+            "intent": "chat",
+            "response": (
+                "I can help with:\n"
+                "📦 **Inventory** — add, update, view, low-stock alerts\n"
+                "💰 **Sales** — record sales, view revenue, profit tracking\n"
+                "👥 **HR** — employees, attendance, leave, payroll\n"
+                "🏭 **Production** — batches, BOM, cost config\n"
+                "🚚 **Supply Chain** — vendors, purchase orders\n"
+                "📊 **Finance** — entries, P&L reports\n"
+                "🤖 **AI** — ask anything in plain English!"
+            ),
+        }
+
+    # WRITE intent — table detected — open form (safest fallback for writes)
+    if is_modify and table:
+        form_info = _TABLE_FORM_MAP.get(table)
+        if form_info:
+            form_name, name_field = form_info
+            prefilled = {}
+            if entity_names:
+                prefilled[name_field] = entity_names[0]
+            if first_num and "quantity" in ui_lower:
+                prefilled["quantity"] = first_int
+            return {
+                "intent": "open_form",
+                "form": form_name,
+                "prefilled_data": prefilled,
+                "message": (
+                    "I couldn't fully parse your request. "
+                    "Opening the form — please fill in the details."
+                ),
+                "_runtime_built": True,
+            }
+
+    # Numbers present but no table — likely an inventory/sale query
+    if first_num and not table:
+        if re.search(r"\b(sell|sold|sale)\b", ui, re.IGNORECASE):
+            return {
+                "intent": "open_form",
+                "form": "add_sale",
+                "prefilled_data": {"quantity_sold": first_int},
+                "message": "Opening sale form. Please complete the item name and price.",
+            }
+        if re.search(r"\b(add|insert)\b", ui, re.IGNORECASE):
+            return {
+                "intent": "open_form",
+                "form": "add_inventory",
+                "prefilled_data": {"quantity": first_int},
+                "message": "Opening inventory form. Please complete the item name and cost.",
+            }
+
+    # READ intent (or a bare question) — return a read_db best guess. When no table
+    # can be inferred we default to inventory_items rather than dead-ending, so a
+    # vague read like "show me the belt" still produces a valid read_db response.
+    if (is_read or is_question) and not is_modify:
+        tbl = table or "inventory_items"
+        search = date_term or (entity_names[0] if entity_names else "all")
+        return {
+            "intent": "read_db",
+            "target_table": tbl,
+            "search_term": search,
+            "empty_response": f"No {tbl.replace('_', ' ')} records found.",
+            "_runtime_built": True,
+        }
+
+    # Absolute fallback — a detected table with no clear verb → read it.
+    if table:
+        return {
+            "intent": "read_db",
+            "target_table": table,
+            "search_term": "all",
+            "empty_response": f"No {table.replace('_', ' ')} records found.",
+            "_runtime_built": True,
+        }
+
+    return None   # Cannot determine intent
+
+
 def _heuristic_fallback_chain(user_input: str) -> dict:
     """Single source of truth for LLM-free routing.
 
@@ -1102,7 +1952,15 @@ def _heuristic_fallback_chain(user_input: str) -> dict:
             ),
         }
 
-    # Priority 6: Helpful fallback with example operations
+    # Priority 6: Last-resort runtime JSON builder — infer a best-guess intent
+    # for prompts no heuristic matched, before falling back to the generic help.
+    runtime = _runtime_json_builder(user_input)
+    if runtime:
+        logger.info("chat_engine: runtime JSON builder produced result: intent=%s",
+                    runtime.get("intent"))
+        return runtime
+
+    # Priority 7: Helpful fallback with example operations
     return {"intent": "chat", "response": _FALLBACK_RESPONSE}
 
 
@@ -1854,6 +2712,54 @@ Business data:
 Write the 3-sentence summary now:"""
 
 
+def check_ollama_health() -> dict:
+    """
+    Check Ollama server health and model availability.
+    Called by /api/health/llm endpoint.
+
+    Returns:
+      {
+        "ollama_running": bool,
+        "model_available": bool,
+        "model_name": str,
+        "url": str,
+        "response_time_ms": float | None,
+        "error": str | None
+      }
+    """
+    import time as _time
+    result = {
+        "ollama_running": False,
+        "model_available": False,
+        "model_name": _OLLAMA_MODEL,
+        "url": _OLLAMA_BASE_URL,
+        "response_time_ms": None,
+        "error": None,
+    }
+    try:
+        import httpx
+        base = _OLLAMA_BASE_URL.replace("/v1", "")
+        t0 = _time.perf_counter()
+        r = httpx.get(f"{base}/api/tags", timeout=3.0)
+        result["response_time_ms"] = round((_time.perf_counter() - t0) * 1000, 1)
+        if r.status_code == 200:
+            result["ollama_running"] = True
+            models = [m.get("name", "") for m in r.json().get("models", [])]
+            result["model_available"] = any(
+                _OLLAMA_MODEL.split(":")[0] in m for m in models
+            )
+            if not result["model_available"]:
+                result["error"] = (
+                    f"Model '{_OLLAMA_MODEL}' not found. "
+                    f"Run: ollama pull {_OLLAMA_MODEL}"
+                )
+        else:
+            result["error"] = f"Ollama returned HTTP {r.status_code}"
+    except Exception as exc:
+        result["error"] = f"Cannot reach Ollama at {_OLLAMA_BASE_URL}: {exc}"
+    return result
+
+
 def generate_executive_summary(kpi_dict: dict) -> str:
     """Call Qwen to generate a 3-sentence business summary from KPI data.
 
@@ -1870,7 +2776,7 @@ def generate_executive_summary(kpi_dict: dict) -> str:
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=200,
-            timeout=20.0,  # longer than routing calls — this is prose generation
+            timeout=_LLM_TIMEOUT_SECONDS * 2,  # prose gen needs more time than routing
         )
         return (response.choices[0].message.content or "").strip()
     except Exception as exc:  # noqa: BLE001
@@ -1905,7 +2811,27 @@ def process_chat(
     ``timings`` (Phase 2): optional dict the caller passes in; if present, the
     duration of the Qwen API call is recorded under "llm_call_ms".
     """
+    # Bound BEFORE the try so the except-handlers (which may retry via the Ollama
+    # fallback) can reference `messages` safely — a var assigned inside the try is
+    # treated as possibly-unbound in the except.
+    messages: list[dict[str, str]] = []
     try:
+        # ── PRE-LLM INTERCEPT — runs before every LLM call ──────────────────
+        # Deterministic read queries (counts, sales/finance/profit-loss by period,
+        # PO status, low stock) are answered here without touching the LLM. Placed
+        # FIRST — before _build_system_prompt / circuit breaker / LLM — so it is
+        # safe even when `schemas` is empty. Setting heuristic_mode makes the
+        # timing log read heuristic=True (not the misleading heuristic=False).
+        _pre = _build_pre_llm_response(user_input)
+        if _pre is not None:
+            if timings is not None:
+                timings["heuristic_mode"] = True
+            logger.info(
+                "chat_engine: PRE-LLM intercept — skipping LLM. intent=%s table=%s",
+                _pre.get("intent"), _pre.get("target_table", ""),
+            )
+            return _pre
+
         system_prompt = _build_system_prompt(schemas, grounding, relevant_memories)
 
         # Short-circuit for greetings and casual messages — no LLM call needed.
@@ -1932,7 +2858,7 @@ def process_chat(
         # Capped at the last 6 turns (3 exchanges) — enough for reference resolution
         # ("update his salary") without letting an old clarifying question linger long
         # enough to poison routing.
-        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        messages = [{"role": "system", "content": system_prompt}]
         for msg in chat_history[-10:]:
             role = msg.get("role", "user")
             if role not in ("user", "assistant"):
@@ -1940,18 +2866,63 @@ def process_chat(
             messages.append({"role": role, "content": str(msg.get("content", ""))})
 
         _t_llm = perf_counter()
-        response = _client.chat.completions.create(
-            model=_MODEL_ID,
-            messages=cast(Any, messages),
-            temperature=0.0,              # deterministic JSON routing
-            max_tokens=700,               # fits Groq free-tier TPM budget (counts toward the limit)
-            timeout=_LLM_TIMEOUT_SECONDS, # 10s (see constant) — Groq answers in 1-3s
-        )
+        try:
+            response = _client.chat.completions.create(
+                model=_MODEL_ID,
+                messages=cast(Any, messages),
+                temperature=0.0,               # deterministic JSON routing (same for both providers)
+                max_tokens=_LLM_MAX_TOKENS,    # 500 for local (VRAM), 700 for Groq (TPM)
+                timeout=_LLM_TIMEOUT_SECONDS,  # 30s local / 10s Groq
+            )
+        except openai.RateLimitError as _rle:
+            # Groq free tier quota / rate limit hit → switch to Ollama immediately
+            logger.warning(
+                "chat_engine: Groq rate-limit/quota hit (%s) — "
+                "switching to Ollama fallback for this request.",
+                _rle
+            )
+            if _OLLAMA_AVAILABLE or _check_ollama_available():
+                response = _ollama_fallback_client.chat.completions.create(
+                    model=_OLLAMA_MODEL,
+                    messages=cast(Any, messages),
+                    temperature=0.0,
+                    max_tokens=500,
+                    timeout=30.0,
+                )
+                logger.info("chat_engine: Ollama fallback responded successfully.")
+            else:
+                logger.error("chat_engine: Ollama also unavailable — using heuristics.")
+                _llm_breaker.record_failure()
+                return _heuristic_fallback_chain(user_input)
+        except openai.APIStatusError as _ase:
+            # 429, 503, 402 (payment required / quota exceeded) → Ollama fallback
+            if _ase.status_code in (429, 402, 503):
+                logger.warning(
+                    "chat_engine: Groq API status %d — switching to Ollama fallback.",
+                    _ase.status_code
+                )
+                if _OLLAMA_AVAILABLE or _check_ollama_available():
+                    response = _ollama_fallback_client.chat.completions.create(
+                        model=_OLLAMA_MODEL,
+                        messages=cast(Any, messages),
+                        temperature=0.0,
+                        max_tokens=500,
+                        timeout=30.0,
+                    )
+                else:
+                    _llm_breaker.record_failure()
+                    return _heuristic_fallback_chain(user_input)
+            else:
+                raise   # re-raise other status errors
         if timings is not None:
             timings["llm_call_ms"] = (perf_counter() - _t_llm) * 1000
 
         # The API responded — reset the breaker's failure count.
         _llm_breaker.record_success()
+
+        # Keep Ollama warm in background so the next request stays fast.
+        if _USE_LOCAL_LLM:
+            threading.Thread(target=_keep_ollama_warm, daemon=True).start()
 
         raw: str = response.choices[0].message.content or ""
         logger.debug("chat_engine raw output: %s", raw)
@@ -2073,13 +3044,32 @@ def process_chat(
         return result
 
     except openai.APITimeoutError:
+        provider = "Ollama" if _USE_LOCAL_LLM else "Groq"
         logger.warning(
-            "chat_engine: Groq LLM API timed out after %.1fs — falling back to heuristics",
-            _LLM_TIMEOUT_SECONDS,
+            "chat_engine: %s timed out after %.1fs — falling back to heuristics",
+            provider, _LLM_TIMEOUT_SECONDS,
         )
         _llm_breaker.record_failure()
         if timings is not None:
             timings["heuristic_mode"] = True
+        # Try Ollama fallback before giving up entirely
+        if not _USE_LOCAL_LLM and (_OLLAMA_AVAILABLE or _check_ollama_available()):
+            try:
+                response = _ollama_fallback_client.chat.completions.create(
+                    model=_OLLAMA_MODEL,
+                    messages=cast(Any, messages),
+                    temperature=0.0,
+                    max_tokens=500,
+                    timeout=30.0,
+                )
+                logger.info("chat_engine: Ollama fallback responded after Groq timeout.")
+                _llm_breaker.record_success()
+                raw = response.choices[0].message.content or ""
+                result = _extract_json(raw)
+                if result:
+                    return result
+            except Exception:
+                pass
         return _heuristic_fallback_chain(user_input)
 
     except Exception as exc:

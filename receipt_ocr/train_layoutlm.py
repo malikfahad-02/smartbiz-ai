@@ -1,15 +1,27 @@
-from __future__ import annotations
-
 """
 train_layoutlm.py — Production-grade LayoutLMv3 fine-tuning for receipt NER.
 
 Upgrades over the baseline script:
   1. GPU enforcement with fp16 mixed-precision training.
-  2. On-the-fly data augmentation (bbox jitter + text noise injection).
+  2. Genuinely per-epoch data augmentation (bbox jitter + text noise injection).
   3. Cosine-with-restarts LR scheduler + early stopping.
   4. Class-weighted CrossEntropyLoss to handle severe O-tag imbalance.
   5. Per-class F1 reporting for detailed diagnostics.
+
+Changelog (CORD schema migration):
+  T-2: augmentation moved from Dataset.map() to Dataset.with_transform(). map()
+       caches its output, so every epoch previously replayed one frozen
+       augmented copy despite the docs claiming otherwise. with_transform runs
+       per __getitem__, so each epoch now genuinely sees fresh noise.
+  T-3: --label-smoothing is now applied inside WeightedLossTrainer. It was a
+       silent no-op before: TrainingArguments(label_smoothing_factor=...) is
+       consumed by Trainer.compute_loss, which this class fully overrides.
+  T-4: empty-split guard on the train merge, matching the val/test paths.
+  T-5: metrics.json records epochs and optimizer steps as separate fields.
+  B3:  --cord-base loads the CORD dataset (naver-clova-ix/cord-v2).
 """
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -23,7 +35,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 from transformers import (
-    DataCollatorForTokenClassification,
     EarlyStoppingCallback,
     EvalPrediction,
     LayoutLMv3ForTokenClassification,
@@ -33,12 +44,32 @@ from transformers import (
 
 from datasets import concatenate_datasets, Dataset, DatasetDict
 from dataset_prep import (
+    CORD_DATASET_ID,
+    build_cord_dataset,
     build_dataset_dict,
     build_kaggle_dataset,
     build_label_maps,
     load_split,
-    prepare_for_layoutlm,
+    report_category_mapping,
 )
+
+
+# ---------------------------------------------------------------------------
+# Split merging
+# ---------------------------------------------------------------------------
+def _merge_split(left, right):
+    """Concatenate two splits, tolerating an empty/featureless side (T-4).
+
+    ``Dataset.from_list([])`` carries no schema (``features == {}``), so
+    ``concatenate_datasets`` on it either raises or yields a featureless
+    dataset depending on the installed ``datasets`` version. The val/test merge
+    paths already guarded against this; the train path did not.
+    """
+    if left is None or len(left) == 0:
+        return right
+    if right is None or len(right) == 0:
+        return left
+    return concatenate_datasets([left, right])
 
 
 # ---------------------------------------------------------------------------
@@ -63,7 +94,10 @@ def _enforce_accelerator() -> str:
         return "mps"
     else:
         print(f"\n{'=' * 60}")
-        print(f"  ⚠️  NO GPU DETECTED — RUNNING ON CPU")
+        # ASCII only: Windows consoles default to cp1252, and printing an emoji
+        # here raised UnicodeEncodeError before the CPU warning could be shown —
+        # so the script crashed instead of explaining itself.
+        print(f"  [!] NO GPU DETECTED - RUNNING ON CPU")
         print(f"  Training will take 10+ hours. This is almost certainly")
         print(f"  not what you want. To continue anyway, re-run with:")
         print(f"    --allow-cpu")
@@ -158,10 +192,28 @@ def prepare_for_layoutlm_with_augmentation(
     text_noise_prob: float = 0.05,
     augment_train: bool = True,
 ):
-    """Wraps dataset_prep.prepare_for_layoutlm with on-the-fly augmentation.
+    """Encode splits for LayoutLMv3, augmenting the train split per epoch.
 
     Augmentation is applied ONLY to the training split. Validation and test
     splits get clean data for fair evaluation.
+
+    T-2 — how augmentation is actually applied:
+        The train split uses ``Dataset.with_transform()``, NOT ``Dataset.map()``.
+        ``map()`` materialises and caches its output once, so every epoch would
+        replay the *same* augmented copy — the previous implementation did this
+        while documenting itself as "on-the-fly". ``with_transform`` runs the
+        encode function on each ``__getitem__``, so epoch 2 sees different
+        jitter and different text noise than epoch 1.
+
+        Reproducibility: a single ``random.Random(42)`` is created here and
+        never reset, so it *advances* across epochs rather than restarting.
+        The run stays reproducible because ``dataloader_num_workers=0`` (kept
+        deliberately to avoid a Windows + CUDA fork deadlock) makes the access
+        order deterministic. Raising num_workers would fork the RNG per worker
+        and break that guarantee.
+
+        Val/test still use ``map()`` — caching clean encodings is correct there
+        and much faster.
     """
     from PIL import Image, ImageFile
     from transformers import LayoutLMv3Processor
@@ -174,7 +226,15 @@ def prepare_for_layoutlm_with_augmentation(
             return img.convert("RGB")
 
     def make_encode_fn(apply_augmentation: bool):
-        """Factory: returns an encode function with or without augmentation."""
+        """Factory: returns an encode function with or without augmentation.
+
+        The returned closure accepts a batch dict (``{column: [values...]}``)
+        and returns encoded model inputs. This shape works for both
+        ``Dataset.map(batched=True)`` and ``Dataset.with_transform()`` — the
+        latter passes single rows as length-1 batches and unnests the result.
+        """
+        # Created ONCE per split and never reseeded, so successive calls (i.e.
+        # successive epochs) draw fresh values. See the T-2 note above.
         rng = random.Random(42) if apply_augmentation else None
 
         def encode_batch(examples: Dict[str, Any]) -> Dict[str, Any]:
@@ -239,17 +299,57 @@ def prepare_for_layoutlm_with_augmentation(
 
     encoded_splits = {}
     for split_name in dataset_dict.keys():
+        split = dataset_dict[split_name]
         do_augment = augment_train and split_name == "train"
-        encode_fn = make_encode_fn(apply_augmentation=do_augment)
-        encoded_splits[split_name] = dataset_dict[split_name].map(
-            encode_fn,
-            batched=True,
-            batch_size=map_batch_size,
-            remove_columns=dataset_dict[split_name].column_names,
-            desc=f"Encoding {split_name}" + (" + augmentation" if do_augment else ""),
-        )
+
+        if do_augment:
+            # T-2: with_transform, NOT map() — re-runs per access so each epoch
+            # draws fresh augmentation instead of replaying one cached copy.
+            encoded_splits[split_name] = split.with_transform(
+                make_encode_fn(apply_augmentation=True)
+            )
+            print(f"       {split_name}: per-epoch augmentation via with_transform "
+                  f"({len(split)} samples, encoded lazily)")
+        else:
+            encoded_splits[split_name] = split.map(
+                make_encode_fn(apply_augmentation=False),
+                batched=True,
+                batch_size=map_batch_size,
+                remove_columns=split.column_names,
+                desc=f"Encoding {split_name}",
+            )
 
     return DatasetDict(encoded_splits), processor
+
+
+# ---------------------------------------------------------------------------
+# 2b. Collator
+# ---------------------------------------------------------------------------
+def collate_encoded(features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+    """Stack already-padded encodings into a batch.
+
+    Replaces DataCollatorForTokenClassification, which cannot be used here:
+    it delegates to ``tokenizer.pad()``, and that chokes on LayoutLMv3's
+    ``pixel_values`` (a 3x224x224 nested list per sample, not a 1-D sequence),
+    raising "Perhaps your features have excessive nesting".
+
+    No padding logic is needed anyway — both encode paths use
+    ``padding="max_length"``, so every field already has a uniform length and
+    the images a fixed shape. This just converts to tensors and stacks.
+    """
+    batch: Dict[str, torch.Tensor] = {}
+    for key in features[0]:
+        values = [f[key] for f in features]
+        if torch.is_tensor(values[0]):
+            batch[key] = torch.stack(values)
+        else:
+            batch[key] = torch.tensor(np.asarray(values))
+    # CrossEntropyLoss requires int64 targets; np may infer a narrower int type.
+    if "labels" in batch:
+        batch["labels"] = batch["labels"].long()
+    if "pixel_values" in batch:
+        batch["pixel_values"] = batch["pixel_values"].float()
+    return batch
 
 
 # ---------------------------------------------------------------------------
@@ -263,9 +363,25 @@ class WeightedLossTrainer(Trainer):
     the overwhelming number of 'O' tokens.
     """
 
-    def __init__(self, class_weights: Optional[torch.Tensor] = None, **kwargs):
+    def __init__(
+        self,
+        class_weights: Optional[torch.Tensor] = None,
+        label_smoothing: float = 0.0,
+        **kwargs,
+    ):
+        """
+        Args:
+            class_weights: Per-class weights for CrossEntropyLoss.
+            label_smoothing: T-3 — applied here rather than via
+                ``TrainingArguments(label_smoothing_factor=...)``. The
+                TrainingArguments setting is consumed by the stock
+                ``Trainer.compute_loss``, which this class fully overrides, so
+                it was previously a silent no-op. Class-weighted loss plus
+                label smoothing is standard practice for imbalanced NER.
+        """
         super().__init__(**kwargs)
         self._class_weights = class_weights
+        self._label_smoothing = float(label_smoothing or 0.0)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None, **kwargs):  # type: ignore[override]
         labels = inputs.pop("labels", None)
@@ -274,11 +390,16 @@ class WeightedLossTrainer(Trainer):
 
         loss = None
         if labels is not None:
-            if self._class_weights is not None:
-                weights = self._class_weights.to(logits.device)
-                loss_fn = nn.CrossEntropyLoss(weight=weights, ignore_index=-100)
-            else:
-                loss_fn = nn.CrossEntropyLoss(ignore_index=-100)
+            weights = (
+                self._class_weights.to(logits.device)
+                if self._class_weights is not None
+                else None
+            )
+            loss_fn = nn.CrossEntropyLoss(
+                weight=weights,
+                ignore_index=-100,
+                label_smoothing=self._label_smoothing,
+            )
             loss = loss_fn(logits.view(-1, logits.shape[-1]), labels.view(-1))
         else:
             loss = outputs.loss
@@ -290,21 +411,33 @@ class WeightedLossTrainer(Trainer):
 # 4. Class Weight Computation
 # ---------------------------------------------------------------------------
 def compute_class_weights(
-    dataset, label2id: Dict[str, int], smoothing: float = 0.1
+    raw_dataset, label2id: Dict[str, int], smoothing: float = 0.1
 ) -> torch.Tensor:
-    """Compute inverse-frequency class weights from the training dataset.
+    """Compute inverse-frequency class weights from the RAW training split.
 
     Uses smoothed inverse frequency: weight_c = (total / (n_classes * count_c))^smoothing_power
     The `smoothing` parameter (0-1) controls how aggressively rare classes are upweighted.
     A value of 0.1 gives mild balancing; 1.0 gives full inverse-frequency.
+
+    Args:
+        raw_dataset: The PRE-encoding split, counted via its ``ner_tags``
+            column — not the encoded split's ``labels``.
+
+    Why raw and not encoded (T-2 consequence): the encoded train split is now a
+    ``with_transform`` dataset. Reading ``encoded["labels"]`` off it would force
+    the transform over every row — slow, and it would derive weights from
+    *augmented* text. Counting word-level ``ner_tags`` is both cheaper and more
+    faithful. It is also numerically equivalent to the old subword counting,
+    which only ever counted the first subword of each word (all others being
+    -100), modulo words past the 512-subword truncation boundary.
     """
     num_classes = len(label2id)
     counts = Counter()
 
-    for label_seq in dataset["labels"]:
-        for label_id in label_seq:
-            if label_id != -100:
-                counts[label_id] += 1
+    o_id = label2id["O"]
+    for tag_seq in raw_dataset["ner_tags"]:
+        for tag in tag_seq:
+            counts[label2id.get(tag, o_id)] += 1
 
     total = sum(counts.values())
     weights = torch.ones(num_classes)
@@ -455,6 +588,18 @@ def main() -> None:
                         help="Fraction of Kaggle data to hold out as test (default 0.15). "
                              "Split is applied before train/val split.")
 
+    # ── CORD dataset integration ────────────────────────────────────────────
+    parser.add_argument("--cord-base", nargs="?", const=CORD_DATASET_ID, default=None,
+                        help="Train on CORD (Consolidated Receipt Dataset). Pass the flag "
+                             f"alone for '{CORD_DATASET_ID}', or give an alternative "
+                             "dataset id / local path. CORD's official train/validation/test "
+                             "split is preserved.")
+    parser.add_argument("--cord-cache-dir", default="./.cord_cache",
+                        help="Where CORD images are materialised to disk (the pipeline reads "
+                             "images by path; HF yields in-memory PIL objects).")
+    parser.add_argument("--cord-max-samples", type=int, default=None,
+                        help="Cap CORD samples per split. For smoke tests only.")
+
     args = parser.parse_args()
 
     # --- Accelerator check ---
@@ -466,12 +611,31 @@ def main() -> None:
     use_fp16 = (device_type == "cuda") and not args.no_fp16
 
     # --- Build raw dataset ---
+    # Three independent sources, any combination allowed: original local dirs,
+    # Kaggle CVAT, and CORD. Start empty and merge each available source in
+    # through _merge_split, which tolerates schemaless empty sides (T-4).
     print("[1/5] Loading dataset splits...")
+
     _have_original = all([
         args.train_image_dir, args.train_json_dir,
         args.dev_image_dir,   args.dev_json_dir,
         args.test_image_dir,  args.test_json_dir,
     ])
+    if not (_have_original or args.kaggle_base or args.cord_base):
+        print(
+            "[ERROR] No dataset source given. Provide at least one of:\n"
+            "  --train-image-dir + --train-json-dir + --dev-* + --test-*   (local dirs)\n"
+            "  --kaggle-base <dir>                                          (Kaggle CVAT)\n"
+            "  --cord-base                                                  (CORD, from HuggingFace)\n"
+            "These can be combined; splits are concatenated per source."
+        )
+        sys.exit(1)
+
+    _empty = Dataset.from_list([])
+    dataset_dict = DatasetDict({"train": _empty, "validation": _empty, "test": _empty})
+    _sources: List[str] = []
+
+    # ── Source 1: original local directories ────────────────────────────────
     if _have_original:
         dataset_dict = build_dataset_dict(
             args.train_image_dir,
@@ -481,18 +645,27 @@ def main() -> None:
             args.test_image_dir,
             args.test_json_dir,
         )
-    elif args.kaggle_base:
-        # Kaggle-only mode: start with empty splits, merge will populate train/val
-        _empty = Dataset.from_list([])
-        if args.test_image_dir and args.test_json_dir:
-            _test_ds = Dataset.from_list(load_split(args.test_image_dir, args.test_json_dir))
-        else:
-            _test_ds = _empty
-        dataset_dict = DatasetDict({"train": _empty, "validation": _empty, "test": _test_ds})
-        print("       No original dataset dirs provided — Kaggle-only mode.")
-    else:
-        print("[ERROR] Provide either --train-image-dir (+ dev/test) or --kaggle-base.")
-        sys.exit(1)
+        _sources.append("original-dirs")
+    elif args.test_image_dir and args.test_json_dir:
+        # Test dir alone is still usable as a held-out set for the other sources.
+        dataset_dict["test"] = Dataset.from_list(
+            load_split(args.test_image_dir, args.test_json_dir)
+        )
+        _sources.append("original-test-only")
+
+    # ── Source 2: CORD ──────────────────────────────────────────────────────
+    if args.cord_base:
+        print(f"       Loading CORD from: {args.cord_base}")
+        cord = build_cord_dataset(
+            cache_dir=args.cord_cache_dir,
+            dataset_id=args.cord_base,
+            max_samples_per_split=args.cord_max_samples,
+        )
+        for split in ("train", "validation", "test"):
+            dataset_dict[split] = _merge_split(dataset_dict[split], cord[split])
+        print(f"       CORD added — train:{len(cord['train'])} "
+              f"val:{len(cord['validation'])} test:{len(cord['test'])}")
+        _sources.append("cord")
 
     # ── Optional Kaggle CVAT dataset merge ──────────────────────────────────
     kaggle_val_ds = None
@@ -522,37 +695,50 @@ def main() -> None:
             kaggle_train_ds = split_dict["train"]
             kaggle_val_ds   = split_dict["test"]
 
-            # Merge train split
-            n_orig  = len(dataset_dict["train"])
-            n_kg    = len(kaggle_train_ds)
-            merged  = concatenate_datasets([dataset_dict["train"], kaggle_train_ds])
-            dataset_dict["train"] = merged
+            # T-4: all three merges go through the empty-split guard. The train
+            # merge previously called concatenate_datasets() unguarded, which
+            # breaks in Kaggle-only mode where the train side is a schemaless
+            # Dataset.from_list([]).
+            n_orig = len(dataset_dict["train"])
+            n_kg   = len(kaggle_train_ds)
+            dataset_dict["train"]      = _merge_split(dataset_dict["train"], kaggle_train_ds)
+            dataset_dict["validation"] = _merge_split(dataset_dict["validation"], kaggle_val_ds)
+            dataset_dict["test"]       = _merge_split(dataset_dict["test"], kaggle_test_ds)
 
-            # Merge Kaggle val into the existing validation split
-            if len(dataset_dict["validation"]) > 0 and len(kaggle_val_ds) > 0:
-                dataset_dict["validation"] = concatenate_datasets(
-                    [dataset_dict["validation"], kaggle_val_ds]
-                )
-            elif len(kaggle_val_ds) > 0:
-                dataset_dict["validation"] = kaggle_val_ds
+            print(f"       Train before Kaggle: {n_orig} samples")
+            print(f"       Kaggle train:        {n_kg} samples")
+            print(f"       Combined train:      {len(dataset_dict['train'])} samples")
+            print(f"       Kaggle val added:    {len(kaggle_val_ds)} samples")
+            print(f"       Kaggle test added:   {len(kaggle_test_ds)} samples")
+        _sources.append("kaggle")
 
-            # Merge Kaggle test into the existing test split
-            if len(kaggle_test_ds) > 0:
-                if len(dataset_dict["test"]) > 0:
-                    dataset_dict["test"] = concatenate_datasets(
-                        [dataset_dict["test"], kaggle_test_ds]
-                    )
-                else:
-                    dataset_dict["test"] = kaggle_test_ds
+    # --- Dataset summary ---
+    if len(dataset_dict["train"]) == 0:
+        print("[ERROR] Training split is empty after loading all sources. Nothing to train on.")
+        sys.exit(1)
 
-            print(f"       Original train:   {n_orig} samples")
-            print(f"       Kaggle train:     {n_kg} samples")
-            print(f"       Combined train:   {len(dataset_dict['train'])} samples")
-            print(f"       Kaggle val added: {len(kaggle_val_ds)} samples")
-            print(f"       Kaggle test added:{len(kaggle_test_ds)} samples")
+    print(f"\n       Sources merged: {', '.join(_sources) or 'none'}")
+    print(f"       train={len(dataset_dict['train'])}  "
+          f"validation={len(dataset_dict['validation'])}  "
+          f"test={len(dataset_dict['test'])}")
+
+    # Show exactly how each source category was mapped, so a field silently
+    # falling through to O is visible rather than discovered via a bad F1.
+    report_category_mapping()
 
     label2id, id2label = build_label_maps(dataset_dict)
-    print(f"       Labels ({len(label2id)}): {sorted(label2id.keys())}")
+
+    # B3: make schema growth obvious at training start. The previous 4-entity /
+    # 9-label schema forced heuristics to reconstruct quantity, unit price,
+    # subtotal and tax; CORD supplies them as learned fields.
+    _entities = sorted({lbl.split("-", 1)[1] for lbl in label2id if lbl != "O"})
+    print(f"       Label schema: {len(label2id)} labels over {len(_entities)} entities")
+    print(f"       Entities: {_entities}")
+    print(f"       Labels:   {sorted(label2id.keys())}")
+    if len(label2id) <= 9:
+        print("       [WARN] Label set is still <= 9 — the old collapsed schema. "
+              "Check that the intended dataset source actually loaded.")
+    print()
 
     # --- Encode with augmentation ---
     print("[2/5] Encoding dataset (with augmentation on train split)...")
@@ -571,8 +757,10 @@ def main() -> None:
     class_weights = None
     if not args.no_class_weights:
         print("[3/5] Computing class weights...")
+        # Counted from the RAW split (see compute_class_weights docstring):
+        # the encoded train split is now lazy/augmented via with_transform.
         class_weights = compute_class_weights(
-            encoded_dataset["train"],
+            dataset_dict["train"],
             label2id,
             smoothing=args.class_weight_smoothing,
         )
@@ -593,7 +781,9 @@ def main() -> None:
     if tokenizer is None:
         raise ValueError("LayoutLMv3Processor tokenizer is unavailable.")
 
-    collator = DataCollatorForTokenClassification(tokenizer=tokenizer, padding=True)
+    # See collate_encoded: the stock token-classification collator cannot pad
+    # LayoutLMv3's pixel_values, and no padding is required in the first place.
+    collator = collate_encoded
     compute_metrics = build_compute_metrics(id2label)
 
     # --- Training Arguments ---
@@ -625,12 +815,24 @@ def main() -> None:
         num_train_epochs=args.epochs,
         weight_decay=args.weight_decay,
         warmup_ratio=args.warmup_ratio,
-        label_smoothing_factor=args.label_smoothing,
+        # T-3: label smoothing is deliberately NOT set here. This argument is
+        # only read by the stock Trainer.compute_loss, which WeightedLossTrainer
+        # overrides — setting it would be inert now and would silently
+        # double-apply if the override were ever removed. The real value is
+        # passed to WeightedLossTrainer(label_smoothing=...) below.
 
         # LR scheduler — cosine with restarts fights overfitting by
         # periodically resetting the LR, allowing the model to escape
         # sharp local minima that memorize the training distribution.
         lr_scheduler_type="cosine_with_restarts",
+
+        # Required by the T-2 with_transform train split. Trainer inspects
+        # dataset.column_names to drop columns the model's forward() doesn't
+        # accept — but a with_transform dataset is lazy, so its column_names
+        # are still the RAW ones (image_path/tokens/bboxes/ner_tags). Trainer
+        # would conclude no column matches and raise. The transform already
+        # emits only model inputs, so disabling the filter is safe.
+        remove_unused_columns=False,
 
         # GPU acceleration
         fp16=use_fp16,
@@ -654,6 +856,7 @@ def main() -> None:
 
     trainer = WeightedLossTrainer(
         class_weights=class_weights,
+        label_smoothing=args.label_smoothing,   # T-3: applied in compute_loss
         model=model,
         args=training_args,
         train_dataset=encoded_dataset["train"],
@@ -692,11 +895,11 @@ def main() -> None:
         gap = val_f1 - test_f1
         print(f"\n  Generalization gap (val_F1 - test_F1): {gap:.4f}")
         if gap > 0.03:
-            print("  ⚠️  Gap > 3% — model may still be overfitting.")
+            print("  [!] Gap > 3% - model may still be overfitting.")
         elif gap < 0.01:
-            print("  ✅  Gap < 1% — excellent generalization!")
+            print("  [OK] Gap < 1% - excellent generalization!")
         else:
-            print("  ✅  Gap is acceptable (1-3%).")
+            print("  [OK] Gap is acceptable (1-3%).")
     else:
         print("\n--- Test Set ---")
         print("  (skipped — no test samples in Kaggle-only mode)")
@@ -717,7 +920,16 @@ def main() -> None:
         "validation": val_metrics,
         "test": test_metrics,
         "config": {
-            "epochs_trained": trainer.state.global_step,
+            # T-5: these are different quantities. global_step counts optimizer
+            # steps (batches / gradient_accumulation_steps); epoch counts passes
+            # over the data. Recording global_step as "epochs_trained" made the
+            # previous run look like 12 epochs when it was 6.
+            "epochs_trained": trainer.state.epoch,
+            "optimizer_steps": trainer.state.global_step,
+            # Recorded so a checkpoint's seed is recoverable from its metrics
+            # rather than only from its directory name.
+            "seed": args.seed,
+            "label_smoothing": args.label_smoothing,
             "learning_rate": args.learning_rate,
             "weight_decay": args.weight_decay,
             "bbox_jitter": args.bbox_jitter,

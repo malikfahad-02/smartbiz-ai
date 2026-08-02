@@ -13,6 +13,7 @@ ImageFile.LOAD_TRUNCATED_IMAGES = True
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
 
 LABEL_COLORS = {
+    # --- line-item level (greens / blues / oranges) ---
     "PRODUCT": (46, 204, 113),
     "PRODUCT_NAME": (46, 204, 113),
     "QUANTITY": (52, 152, 219),
@@ -20,8 +21,17 @@ LABEL_COLORS = {
     "UNIT_PRICE": (230, 126, 34),
     "TOTAL_PRICE": (231, 76, 60),
     "ITEM_TOTAL": (231, 76, 60),
+    # --- header ---
     "STORE_NAME": (155, 89, 182),
     "DATE": (26, 188, 156),
+    # --- document level (added with the CORD schema; warm/violet tones so
+    #     summary rows are visually distinct from line items in the audit PNGs) ---
+    "SUBTOTAL": (241, 196, 15),
+    "TAX": (211, 84, 0),
+    "SERVICE_CHARGE": (192, 57, 43),
+    "GRAND_TOTAL": (142, 68, 173),
+    "CASH": (127, 140, 141),
+    "CHANGE": (44, 62, 80),
     "O": (149, 165, 166),
 }
 
@@ -68,23 +78,10 @@ def _resolve_image_for_payload(image_dir: Path, json_stem: str, payload: Dict[st
     return None
 
 
-def _map_category_to_entity(category: str) -> str:
-    c = (category or "").lower()
-
-    if "date" in c:
-        return "DATE"
-    if any(k in c for k in ("store", "merchant", "seller", "company", "vendor")):
-        return "STORE_NAME"
-    if "unitprice" in c:
-        return "UNIT_PRICE"
-    if any(k in c for k in (".nm", "_nm", "item", "product", "menu.nm", "menu.sub_nm")):
-        return "PRODUCT_NAME"
-    if any(k in c for k in ("qty", "cnt", ".num", "_num", "quantity")):
-        return "QUANTITY"
-    if "price" in c:
-        return "TOTAL_PRICE"
-
-    return "O"
+# Single source of truth: this module previously kept its own divergent copy of
+# the category→entity mapping, so audit visualisations silently disagreed with
+# the labels actually used for training. Import the shared one instead.
+from dataset_prep import _map_category_to_entity, report_category_mapping  # noqa: E402
 
 
 def _label_parts(label: str) -> Tuple[str, str]:
@@ -251,11 +248,21 @@ def _draw_labeled_boxes(image: Image.Image, tokens: List[Dict[str, Any]], image_
         draw.rectangle(text_box, fill=(0, 0, 0))
         draw.text((x0, max(0, y0 - 13)), label_text, fill=color, font=font)
 
+    legend_items = [
+        "PRODUCT_NAME", "QUANTITY", "UNIT_PRICE", "ITEM_TOTAL",
+        "SUBTOTAL", "TAX", "SERVICE_CHARGE", "GRAND_TOTAL", "CASH", "CHANGE",
+        "STORE_NAME", "DATE",
+    ]
+
     legend_y = 10
-    draw.rectangle([8, legend_y - 2, 270, legend_y + 14 + (14 * 6)], fill=(0, 0, 0))
+    # Height is derived from the legend length — it was hardcoded to 6 rows and
+    # would have clipped the document-level entities added with the CORD schema.
+    draw.rectangle(
+        [8, legend_y - 2, 270, legend_y + 14 + (14 * len(legend_items))],
+        fill=(0, 0, 0),
+    )
     draw.text((12, legend_y), f"AUDIT: {image_name}", fill=(255, 255, 255), font=font)
 
-    legend_items = ["PRODUCT_NAME", "QUANTITY", "UNIT_PRICE", "TOTAL_PRICE", "STORE_NAME", "DATE"]
     for i, key in enumerate(legend_items, start=1):
         color = LABEL_COLORS.get(key, (255, 255, 255))
         draw.text((12, legend_y + i * 14), key, fill=color, font=font)
