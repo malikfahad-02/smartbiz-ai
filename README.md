@@ -1,6 +1,6 @@
 # SmartBiz AI
 
-An AI-powered ERP system that automates receipt processing, inventory management, payroll, and business reporting through a conversational interface.
+SmartBiz AI is an intelligent ERP platform built with FastAPI, React, and PostgreSQL that streamlines small and medium enterprise operations. It combines LayoutLMv3 and EasyOCR-powered receipt processing with a conversational text-to-SQL interface to automate inventory tracking, sales, HR, payroll, finance, supply chain workflows, and business reporting.
 
 ## Tech Stack
 
@@ -210,3 +210,5 @@ All endpoints except `/api/auth/login`, `/api/signup`, and `/api/health` require
 ## License
 
 MIT
+
+
